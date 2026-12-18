@@ -2,7 +2,6 @@
 
 A native C++ macOS 27 (Golden Gate)-style desktop shell for Windows 11, written from scratch (Win32 + Direct2D + DirectWrite).
 It replaces the Windows taskbar with a macOS-style menu bar and Dock, and adds Control Center, Notification Center, Spotlight, a Finder and Liquid Glass effects, all driving real Windows features (Wi-Fi, Bluetooth, volume, brightness, media sessions, notifications, startup apps).
-The original WacOS repo was used only as a feature reference; no code or assets were downloaded from it.
 
 ![LarpOS Notification Center, light mode](docs/screenshots/notification-center-light.png)
 
