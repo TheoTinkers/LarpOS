@@ -11,7 +11,7 @@ The original WacOS repo was used only as a feature reference; no code or assets 
 | ![Desktop with the menu bar and Dock](docs/screenshots/desktop-dark.png) | ![Control Center and the pear menu](docs/screenshots/control-center-light.png) |
 | ![Spotlight](docs/screenshots/spotlight-dark.png) | ![Bluetooth menu with accessory batteries](docs/screenshots/bluetooth-menu-light.png) |
 
-**[See every feature with light and dark screenshots â†’ docs/FEATURES.md](docs/FEATURES.md)**
+**[See every feature with light and dark screenshots → docs/FEATURES.md](docs/FEATURES.md)**
 
 ## Install
 
@@ -88,18 +88,18 @@ Screenshots of each feature, in light and dark mode, are in [docs/FEATURES.md](d
 - **Spotlight**: glass search bar, Start-menu app index, built-in commands, inline calculator.
 - **Control Center**: Wi-Fi and Bluetooth flyouts, Nearby Share, Focus (turns Windows Do Not Disturb on and off), Dark Mode (live theme switch), Display and Sound sliders that set the real brightness and volume, follow the brightness and volume keys, and move 5% per mouse-wheel notch, Now Playing (the current Windows media session: title, artist, artwork, previous / play-pause / next; src/media.cpp). Clicking the artwork or title, or the speaker button on the Sound slider, opens Playing From (pick which app the controls drive; the pick holds until that app ends its media session) and Output (switch the playback device for every app).
 - **Notification Center**: click the clock. A glass column slides in from the right with Windows notifications (stacked per app; click a stack to open it, hover for the close button) above Calendar, Clock and Battery widgets. New notifications also show as macOS-style banners at the top right for 5 s (not while Do Not Disturb is on). Notifications come from Windows' notification list (src/notify.cpp); where Windows or a Group Policy denies access, the column says so and shows only the widgets.
-- **Accessory batteries**: connected Bluetooth devices that report a charge (the same number Settings â€º Bluetooth shows) appear as `77%` in the Bluetooth menu and as rings next to this PC's in the Battery widget (up to 3 devices). Each device gets a macOS-style icon (Magic Mouse, keyboard, trackpad, AirPods / AirPods Pro / AirPods Max, earbuds, headphones, microphone, speaker, iPhone, iPad, watch, game controller, pen) chosen from the Bluetooth Class of Device or LE Appearance Windows reads from the device, Apple's product id, then the name (src/quickcontrols.cpp `BtClassify`, src/devicons.cpp).
+- **Accessory batteries**: connected Bluetooth devices that report a charge (the same number Settings › Bluetooth shows) appear as `77%` in the Bluetooth menu and as rings next to this PC's in the Battery widget (up to 3 devices). Each device gets a macOS-style icon (Magic Mouse, keyboard, trackpad, AirPods / AirPods Pro / AirPods Max, earbuds, headphones, microphone, speaker, iPhone, iPad, watch, game controller, pen) chosen from the Bluetooth Class of Device or LE Appearance Windows reads from the device, Apple's product id, then the name (src/quickcontrols.cpp `BtClassify`, src/devicons.cpp).
 - **Volume and brightness pop-up**: the macOS 27 Sound / Display pop-up under the menu bar's right end. The volume keys step 1/16 like macOS and no longer show Windows' volume flyout (`--keep-volume-keys` gives them back to Windows); brightness keys show it too, but Windows' own brightness flyout still appears next to it.
 - **About This PC**: chip, memory, display, Windows version.
 - **Light and dark mode** follow Windows at start and can be switched live.
-- Built-in apps map to Windows equivalents (Safari â†’ Edge, Mail/Calendar â†’ Outlook, Notes â†’ Notepad, Terminal â†’ Windows Terminal, and so on).
+- Built-in apps map to Windows equivalents (Safari → Edge, Mail/Calendar → Outlook, Notes → Notepad, Terminal → Windows Terminal, and so on).
 
 ## Assets and licences
 
 - UI font: **Inter** (SIL Open Font License, `assets/fonts/OFL.txt`) as the SF Pro look-alike; falls back to Segoe UI Variable.
 - Glyphs: Segoe Fluent Icons (ships with Windows 11).
 - App icons and the LarpOS emblem are original and drawn in code (`src/gfx.cpp`). No Apple artwork is used.
-- LarpOS ships no wallpapers. The desktop shows your Windows background (Settings > Personalization > Background) with the same fit mode, including slideshow, Windows Spotlight and solid colours, and updates when you change it. Right-click the desktop and choose Change Wallpaperâ€¦ to open that page.
+- LarpOS ships no wallpapers. The desktop shows your Windows background (Settings > Personalization > Background) with the same fit mode, including slideshow, Windows Spotlight and solid colours, and updates when you change it. Right-click the desktop and choose Change Wallpaper… to open that page.
 
 ## Known gaps (for review)
 
