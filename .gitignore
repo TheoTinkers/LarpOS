@@ -1,0 +1,6 @@
+toolchain/
+obj/
+bin/
+shots/
+dist/
+backup/
