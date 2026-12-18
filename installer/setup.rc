@@ -1,0 +1,33 @@
+#include <windows.h>
+
+1 ICON "..\\assets\\LarpOS.ico"
+1 RT_MANIFEST "setup.manifest"
+
+101 RCDATA "..\\obj\\release\\LarpOS.exe"
+102 RCDATA "..\\assets\\fonts\\InterVariable.ttf"
+103 RCDATA "..\\assets\\fonts\\OFL.txt"
+104 RCDATA "..\\README.md"
+
+VS_VERSION_INFO VERSIONINFO
+FILEVERSION 1,0,0,0
+PRODUCTVERSION 1,0,0,0
+FILEOS VOS_NT_WINDOWS32
+FILETYPE VFT_APP
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904B0"
+    BEGIN
+      VALUE "CompanyName", "LarpOS"
+      VALUE "FileDescription", "LarpOS Setup"
+      VALUE "FileVersion", "1.0.0"
+      VALUE "ProductName", "LarpOS"
+      VALUE "ProductVersion", "1.0.0"
+      VALUE "OriginalFilename", "LarpOS-Setup.exe"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x409, 1200
+  END
+END
