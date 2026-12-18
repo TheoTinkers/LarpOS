@@ -1,0 +1,156 @@
+#include "common.h"
+
+std::vector<Surface*> g_surfaces;
+Surface* g_painting = nullptr;
+ID2D1DCRenderTarget* g_dcrt = nullptr;
+static bool s_selfMove = false;
+
+static LRESULT CALLBACK SurfaceProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
+  auto* s = (Surface*)GetWindowLongPtrW(h, GWLP_USERDATA);
+  if (m == WM_NCCREATE) {
+    SetWindowLongPtrW(h, GWLP_USERDATA, (LONG_PTR)((CREATESTRUCTW*)lp)->lpCreateParams);
+    return DefWindowProcW(h, m, wp, lp);
+  }
+  if (!s) return DefWindowProcW(h, m, wp, lp);
+  static const UINT kTestQuery = RegisterWindowMessageW(L"LarpOS.TestQuery");
+  if (m == kTestQuery) return s->OnTestQuery(wp, lp);
+  float sc = G.scale;
+  switch (m) {
+    case WM_MOUSEACTIVATE:
+      if (GetWindowLongW(h, GWL_EXSTYLE) & WS_EX_NOACTIVATE) return MA_NOACTIVATE;
+      break;
+    case WM_NCHITTEST: {
+      POINT p{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+      return s->OnNcHit(p.x / sc - s->x, p.y / sc - s->y);
+    }
+    case WM_MOUSEMOVE:
+      if (!s->hovering) {
+        TRACKMOUSEEVENT t{sizeof(t), TME_LEAVE, h, 0};
+        TrackMouseEvent(&t);
+        s->hovering = true;
+      }
+      [[fallthrough]];
+    case WM_LBUTTONDOWN: case WM_LBUTTONUP: case WM_LBUTTONDBLCLK: case WM_RBUTTONUP:
+      s->OnMouse(m, GET_X_LPARAM(lp) / sc, GET_Y_LPARAM(lp) / sc, wp);
+      return 0;
+    case WM_MOUSEWHEEL: case WM_MOUSEHWHEEL: {
+      POINT p{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+      s->OnMouse(m, p.x / sc - s->x, p.y / sc - s->y, wp);
+      return 0;
+    }
+    case WM_MOUSELEAVE:
+      s->hovering = false;
+      s->OnMouse(m, -1, -1, 0);
+      return 0;
+    case WM_KEYDOWN: case WM_CHAR: case WM_SYSKEYDOWN:
+      s->OnKey(m, wp, lp);
+      return 0;
+    case WM_TIMER: s->OnTimer(wp); return 0;
+    case WM_ACTIVATE: s->OnActivate(LOWORD(wp) != WA_INACTIVE); break;
+    case WM_WINDOWPOSCHANGED: {
+      auto* wpos = (WINDOWPOS*)lp;
+      if (!s_selfMove && !(wpos->flags & SWP_NOSIZE) && s->visible) {
+        s->x = wpos->x / sc; s->y = wpos->y / sc; s->w = wpos->cx / sc; s->h = wpos->cy / sc;
+        s->Layout();
+        s->Render();
+      } else if (!s_selfMove && !(wpos->flags & SWP_NOMOVE)) {
+        s->x = wpos->x / sc; s->y = wpos->y / sc;
+      }
+      if (!s_selfMove) BackdropFollow(s);  // dragged or raised by the system: keep the glass backdrop underneath
+      break;
+    }
+    case WM_CLOSE: s->Show(false); return 0;
+    case WM_APP + 1: AppBarCallback(h, wp, lp); return 0;
+    // Surfaces have no menus; a lone Alt (e.g. the Alt up after Alt+Space) must not start a modal menu loop.
+    case WM_SYSCOMMAND: if ((wp & 0xFFF0) == SC_KEYMENU) return 0; break;
+    case WM_SETTINGCHANGE:
+      // Every surface gets this broadcast; RegenerateWallpaper skips the reload when nothing changed.
+      if ((wp == SPI_SETDESKWALLPAPER || wp == SPI_SETDESKPATTERN) && RegenerateWallpaper()) RenderAll();
+      break;
+    case WM_SYSCOLORCHANGE: if (RegenerateWallpaper()) RenderAll(); break;  // solid-colour background changed
+    case WM_DISPLAYCHANGE: ShellDisplayChanged(); break;
+    case WM_DPICHANGED: ShellDisplayChanged(); return 0;  // the shell re-lays out its own surfaces at the new scale
+  }
+  return DefWindowProcW(h, m, wp, lp);
+}
+
+void Surface::Create(DWORD ex, bool activatable) {
+  if (g_snapshot) return;
+  static bool reg = false;
+  if (!reg) {
+    WNDCLASSEXW wc{sizeof(wc)};
+    wc.style = CS_DBLCLKS;
+    wc.lpfnWndProc = SurfaceProc;
+    wc.hInstance = g_inst;
+    wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
+    // LarpOS app icon from LarpOS.rc, so Finder and About show it in Alt+Tab and the taskbar.
+    wc.hIcon = (HICON)LoadImageW(g_inst, MAKEINTRESOURCEW(1), IMAGE_ICON, GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON), 0);
+    wc.hIconSm = (HICON)LoadImageW(g_inst, MAKEINTRESOURCEW(1), IMAGE_ICON, GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), 0);
+    wc.lpszClassName = L"LarpOSSurface";
+    RegisterClassExW(&wc);
+    reg = true;
+  }
+  DWORD exs = WS_EX_LAYERED | ex | (activatable ? 0 : (WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW));
+  hwnd = CreateWindowExW(exs, L"LarpOSSurface", L"LarpOS", WS_POPUP, int(x * G.scale), int(y * G.scale),
+                         std::max(1, int(w * G.scale)), std::max(1, int(h * G.scale)), nullptr, nullptr, g_inst, this);
+  g_surfaces.push_back(this);
+}
+
+void Surface::Show(bool show) {
+  visible = show;
+  if (!hwnd) return;
+  if (show) {
+    Layout();
+    Render();
+    CaptureExclude(this);  // while still hidden, so the newest captured frame never contains this glass
+    ShowWindow(hwnd, (GetWindowLongW(hwnd, GWL_EXSTYLE) & WS_EX_NOACTIVATE) ? SW_SHOWNOACTIVATE : SW_SHOW);
+    BackdropFollow(this);
+  } else {
+    ShowWindow(hwnd, SW_HIDE);
+    BackdropHide(this);
+  }
+}
+
+void Surface::Move(float nx, float ny, float nw, float nh) {
+  x = nx; y = ny; w = nw; h = nh;
+  Layout();
+  if (visible) Render();
+}
+
+void Surface::Render() {
+  if (!hwnd || !visible || !g_dcrt) return;
+  int pw = std::max(1, (int)std::ceil(w * G.scale)), ph = std::max(1, (int)std::ceil(h * G.scale));
+  if (!memdc) memdc = CreateCompatibleDC(nullptr);
+  if (pw != dibW || ph != dibH) {
+    if (dib) DeleteObject(dib);
+    BITMAPINFO bi{};
+    bi.bmiHeader = {sizeof(BITMAPINFOHEADER), pw, -ph, 1, 32, BI_RGB};
+    void* bits = nullptr;
+    dib = CreateDIBSection(memdc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    SelectObject(memdc, dib);
+    dibW = pw; dibH = ph;
+  }
+  RECT rc{0, 0, pw, ph};
+  g_dcrt->BindDC(memdc, &rc);
+  g_dcrt->BeginDraw();
+  g_dcrt->SetTransform(D2D1::Matrix3x2F::Identity());
+  g_dcrt->Clear(D2D1::ColorF(0, 0, 0, 0));
+  g_painting = this;
+  glass.clear();
+  capGlass = false;
+  Paint(g_dcrt);
+  g_painting = nullptr;
+  HRESULT hr = g_dcrt->EndDraw();
+  if (hr == D2DERR_RECREATE_TARGET) { GfxBindTarget(g_dcrt); return; }
+  POINT dst{int(std::lround(x * G.scale)), int(std::lround(y * G.scale))}, src{0, 0};
+  SIZE sz{pw, ph};
+  BLENDFUNCTION bf{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
+  s_selfMove = true;
+  UpdateLayeredWindow(hwnd, nullptr, &dst, &sz, memdc, &src, 0, &bf, ULW_ALPHA);
+  s_selfMove = false;
+  BackdropSync(this, dst.x, dst.y, pw, ph);
+}
+
+void RenderAll() {
+  for (auto* s : g_surfaces) if (s->visible) { s->Layout(); s->Render(); }
+}
