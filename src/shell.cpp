@@ -597,7 +597,7 @@ struct MenuBar : Surface {
   int Hit(float mx, float my) { for (auto& hh : hots) if (InRect(hh.r, mx, my)) return hh.id; return -1; }
   // Test hook (LarpOS.TestQuery): centre x in DIPs of menu-bar item `wp` (20 clock ... 25 tray), or -1.
   // wp = 100: 1 when this bar is dimmed because the front window is on another display.
-  LRESULT OnTestQuery(WPARAM wp, LPARAM) override {
+  LRESULT OnTestQuery(WPARAM wp, LPARAM lp) override {
     if (wp == 100) return s_activeMon && hwnd && MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) != s_activeMon;
     for (auto& hh : hots) if (hh.id == (int)wp) return (LRESULT)((hh.r.left + hh.r.right) / 2);
     return -1;
@@ -1366,8 +1366,10 @@ struct Dock : Surface {
     }
     Render();
   }
-  // Tile wp for tests\live.cpp: bits 0-7 built-in app index (0xFF = other exe), 8-11 kind, bit 12 pinned,
-  // bit 13 running, bits 16-31 centre x in physical px within the Dock window with no magnification.
+  // Tile wp for tests\live.cpp: bits 0-7 built-in app index (0xFF = other exe), bit 8-11 kind, bit 12 pinned,
+  // bit 13 running, bits 16-31 centre x in DIPs within the Dock window with no magnification. tests\live.cpp
+  // posts these back as input, and Windows auto-converts posted input to the window's DPI space, so DIPs (not
+  // physical px) are the right unit here.
   LRESULT OnTestQuery(WPARAM wp, LPARAM) override {
     if (wp >= tiles.size()) return -1;
     float saved = mouseX; mouseX = -1; Compute();
@@ -1375,7 +1377,7 @@ struct Dock : Surface {
     mouseX = saved; Compute();
     auto& t = tiles[wp];
     return LRESULT(t.builtin >= 0 ? t.builtin & 0xFF : 0xFF) | LRESULT(t.kind) << 8 | LRESULT(t.pin >= 0) << 12 |
-           LRESULT(t.running) << 13 | LRESULT(std::lround(cx * G.scale) & 0xFFFF) << 16;
+           LRESULT(t.running) << 13 | LRESULT(std::lround(cx) & 0xFFFF) << 16;
   }
   void OnTimer(UINT_PTR id) override {
     if (id == 3) { if (bounce < 0) KillTimer(hwnd, 3); Render(); return; }
@@ -4120,11 +4122,17 @@ void ReRegisterAppBars() {  // Explorer forgets appbars when it restarts, and re
 }
 
 // ---------- Displays ----------
-// The shell lives on the main display. GetDpiForSystem() is fixed at sign-in, so read the main display's current scale.
+// The shell lives on the main display. GetDpiForSystem() is fixed at sign-in and lies on mixed-DPI systems (it
+// returns the logon system DPI, not the primary's current one), so it must NOT be the fallback: a transient
+// GetDpiForMonitor failure or a display-topology flicker would otherwise flip G.scale mid-session (observed: a
+// secondary 4K TV whose topology flickers made the shell oscillate between 1.5 and 2.25, re-laying out and
+// recreating every surface each time). Keep the last good value instead.
 UINT PrimaryDpi() {
+  static UINT lastGood = 0;
   UINT dx = 0, dy = 0;
   HMONITOR m = MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
-  return SUCCEEDED(GetDpiForMonitor(m, MDT_EFFECTIVE_DPI, &dx, &dy)) && dx ? dx : GetDpiForSystem();
+  if (SUCCEEDED(GetDpiForMonitor(m, MDT_EFFECTIVE_DPI, &dx, &dy)) && dx) { lastGood = dx; return dx; }
+  return lastGood ? lastGood : 144;
 }
 // A monitor plugged in or removed, "Make this my main display", or a new resolution or scale on the main display.
 // Every surface gets WM_DISPLAYCHANGE / WM_DPICHANGED, so coalesce them and re-lay out once the change settles.

@@ -138,20 +138,12 @@ static const UINT kTestQuery = RegisterWindowMessageW(L"LarpOS.TestQuery");
 // Menu-bar item `wp`'s centre x as PHYSICAL client px for posting to a DPI-aware shell window (Phys is defined
 // below; the query itself answers in DIPs, and at 96 DPI the two coincide, which is how the DIP leak survived).
 static int BarItemX(HWND bar, int id);
-// Client-coordinate DIP -> physical px for posting to a DPI-aware shell window.
-// Neither GetDpiForWindow nor GetDeviceCaps can be trusted here: this suite is deliberately DPI-unaware, so both
-// report VIRTUALIZED 96-DPI values (the old GetDpiForWindow version made this helper a no-op, and every converted
-// posted click landed at 1/scale of its target). EnumDisplaySettings is documented as not DPI aware: it returns
-// the real device pixels, from which the scale follows by comparison with the virtualized GetSystemMetrics.
-static int Phys(HWND, int dip) {
-  static const double scale = [] {
-    DEVMODEW dm{sizeof(dm)};
-    if (!EnumDisplaySettingsW(nullptr, ENUM_CURRENT_SETTINGS, &dm) || !dm.dmPelsWidth) return 1.0;
-    int vw = GetSystemMetrics(SM_CXSCREEN);
-    return vw > 0 ? double(dm.dmPelsWidth) / vw : 1.0;
-  }();
-  return int(dip * scale + 0.5);
-}
+// Posted input is auto-converted by Windows from this (DPI-unaware) thread's space to each target window's own
+// space: for the per-monitor-aware shell that conversion is x1.5, and the wndproc then divides by G.scale (x1.5),
+// so the value to POST is the DIP coordinate itself. Posting pre-scaled physical px (as earlier versions did)
+// double-scales. An unaware thread's view of a 1.5-aware window (GetWindowRect etc.) IS the shell's DIP space,
+// which is exactly the space all layout constants (menu item rows, slider rows, queried item centres) live in.
+static int Phys(HWND, int dip) { return dip; }
 static int BarItemX(HWND bar, int id) {
   DWORD_PTR r = 0;
   if (SendMessageTimeoutW(bar, kTestQuery, id, 0, SMTO_ABORTIFHUNG, 3000, &r) && (LRESULT)r != -1) return Phys(bar, (int)r);
