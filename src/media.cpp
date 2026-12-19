@@ -14,12 +14,14 @@
 using namespace winrt::Windows::Media::Control;
 namespace wss = winrt::Windows::Storage::Streams;
 
-static std::mutex s_mx;
-static MediaInfo s_info;
-static std::vector<MediaSource> s_sources;
+// Leaked on purpose: every media operation runs on a detached thread that can outlive main(); touching a destroyed
+// mutex/vector/wstring during CRT static destruction is an AV on quit (same teardown-race class as notify.cpp).
+static auto& s_mx = *new std::mutex;
+static auto& s_info = *new MediaInfo;
+static auto& s_sources = *new std::vector<MediaSource>;
 // The app picked under Playing From (its AUMID). Windows changes its current session whenever another app starts
 // playing, so the pick holds until that app's session closes, then the controls follow Windows again.
-static std::wstring s_pick;
+static auto& s_pick = *new std::wstring;
 static std::atomic<unsigned> s_gen{0};
 static std::atomic<bool> s_busy{false};
 static GlobalSystemMediaTransportControlsSessionManager s_mgr{nullptr};

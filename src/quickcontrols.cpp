@@ -47,8 +47,10 @@ void FocusSet(bool on) {
 }
 
 // ---------- Bluetooth ----------
-static std::mutex s_btMu;
-static BtState s_bt;
+// Leaked on purpose: the Bluetooth queries below run on detached threads that can outlive main(); a destroyed
+// mutex/BtState during CRT static destruction is an AV on quit (same teardown-race class as notify.cpp).
+static auto& s_btMu = *new std::mutex;
+static auto& s_bt = *new BtState;
 static std::atomic<unsigned> s_btGen{0};
 static std::atomic<bool> s_btBusy{false}, s_btAgain{false};
 

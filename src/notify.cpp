@@ -30,10 +30,12 @@ using namespace winrt::Windows::UI::Notifications::Management;
 namespace wf = winrt::Windows::Foundation;
 namespace wss = winrt::Windows::Storage::Streams;
 
-static std::mutex s_mx;
-static std::vector<Notif> s_list;              // newest first
-static std::map<std::wstring, std::vector<unsigned char>> s_logos;  // by AUMID, worker thread only
-static std::deque<std::function<void(UserNotificationListener&)>> s_jobs;
+// Leaked on purpose: NotifyStop detaches the worker when a WinRT call is stuck, and the thread can outlive main()
+// and touch these during CRT static destruction (AV in Logo() at process exit). Leaking them makes teardown harmless.
+static auto& s_mx = *new std::mutex;
+static auto& s_list = *new std::vector<Notif>;              // newest first
+static auto& s_logos = *new std::map<std::wstring, std::vector<unsigned char>>;  // by AUMID, worker thread only
+static auto& s_jobs = *new std::deque<std::function<void(UserNotificationListener&)>>;
 static std::atomic<unsigned> s_gen{0};
 static std::atomic<bool> s_available{false}, s_running{false};
 static std::atomic<int> s_reason{0};
@@ -55,12 +57,17 @@ static std::vector<unsigned char> Logo(const winrt::Windows::UI::Notifications::
   if (auto it = s_logos.find(aumid); it != s_logos.end()) return it->second;
   std::vector<unsigned char> bytes;
   try {
-    auto ref = n.AppInfo().DisplayInfo().GetLogo(wf::Size{64, 64});
+    auto info = n.AppInfo();
+    if (!info) return s_logos[aumid] = bytes;  // stale toast from a removed app: no AppInfo to read
+    auto ref = info.DisplayInfo().GetLogo(wf::Size{64, 64});
+    if (!ref) return s_logos[aumid] = bytes;   // app without a logo
     auto st = ref.OpenReadAsync().get();
+    if (!st) return s_logos[aumid] = bytes;
     auto size = (uint32_t)std::min<uint64_t>(st.Size(), 4u << 20);
+    if (!size) return s_logos[aumid] = bytes;
     wss::Buffer buf(size);
     auto got = st.ReadAsync(buf, size, wss::InputStreamOptions::None).get();
-    bytes.assign(got.data(), got.data() + got.Length());
+    if (got && got.Length()) bytes.assign(got.data(), got.data() + got.Length());
   } catch (...) {}
   return s_logos[aumid] = bytes;
 }
@@ -75,8 +82,10 @@ static unsigned Reload(UserNotificationListener& l) {
     x.id = n.Id();
     try {
       auto info = n.AppInfo();
-      x.aumid = info.AppUserModelId();
-      x.app = info.DisplayInfo().DisplayName();
+      if (info) {
+        x.aumid = info.AppUserModelId();
+        x.app = info.DisplayInfo().DisplayName();
+      }
     } catch (...) {}
     try {
       auto b = n.Notification().Visual().GetBinding(KnownNotificationBindings::ToastGeneric());

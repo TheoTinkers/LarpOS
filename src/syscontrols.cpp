@@ -269,8 +269,11 @@ static std::wstring MonitorName(const wchar_t* gdiDevice) {
 // With a built-in panel, Control Center's Display slider drives only the panel and each DDC/CI monitor gets its
 // own slider, as on macOS. Without one (desktop PCs), the single slider drives every DDC/CI monitor.
 struct ExtDisplay { std::wstring device, name; int level = -1, target = -1; };
-static std::mutex s_extMu;
-static std::vector<ExtDisplay> s_ext;
+// Leaked on purpose (same rationale as s_vol above): SysControlsStart detaches both brightness threads and they
+// can be touching these when CRT static destruction runs at process exit — a destroyed mutex/vector under a live
+// thread is an AV on quit, exactly like the notify-worker teardown race.
+static auto& s_extMu = *new std::mutex;
+static auto& s_ext = *new std::vector<ExtDisplay>;
 static std::atomic<unsigned> s_extGen{0};
 
 static void BrightnessWorker() {

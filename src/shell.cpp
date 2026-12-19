@@ -1512,8 +1512,10 @@ static void NoteRecent(const Entry& e) {
 }
 // App icons come from the shell (Store apps have no .exe icon). A low-priority thread renders them after the index is
 // built so the first Win press shows a full grid; anything it hasn't reached yet loads on first paint.
-static std::mutex s_iconMx;
-static std::map<std::wstring, HBITMAP> s_iconHb;  // nullptr = taken by the painter or no icon
+// Leaked on purpose: the icon loader below runs on a detached thread that can outlive main(); a destroyed mutex/map
+// during CRT static destruction is an AV on quit (same teardown-race class as notify.cpp).
+static auto& s_iconMx = *new std::mutex;
+static auto& s_iconHb = *new std::map<std::wstring, HBITMAP>;  // nullptr = taken by the painter or no icon
 // Asked for more than a legacy icon's largest size, the shell draws it inside a faint grey frame (corner alpha ~34).
 static bool ShellFramed(HBITMAP hb) {
   BITMAP bm{};
