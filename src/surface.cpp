@@ -5,6 +5,19 @@ Surface* g_painting = nullptr;
 ID2D1DCRenderTarget* g_dcrt = nullptr;
 static bool s_selfMove = false;
 
+// A DCRenderTarget that reports D2DERR_RECREATE_TARGET is dead (GPU driver reset). Painting on against a
+// lost device is what AV'd inside the first CreateShell paint on affected systems, so rebuild the target
+// once here; surfaces simply skip painting until it is back.
+static bool EnsureDcTarget() {
+  if (g_dcrt) return true;
+  if (!G.d2d) return false;
+  auto props = D2D1::RenderTargetProperties(D2D1_RENDER_TARGET_TYPE_DEFAULT,
+      D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), 96.f * G.scale, 96.f * G.scale);
+  if (FAILED(G.d2d->CreateDCRenderTarget(&props, &g_dcrt))) return false;
+  GfxBindTarget(g_dcrt);
+  return true;
+}
+
 static LRESULT CALLBACK SurfaceProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
   auto* s = (Surface*)GetWindowLongPtrW(h, GWLP_USERDATA);
   if (m == WM_NCCREATE) {
@@ -118,7 +131,8 @@ void Surface::Move(float nx, float ny, float nw, float nh) {
 }
 
 void Surface::Render() {
-  if (!hwnd || !visible || !g_dcrt) return;
+  if (!hwnd || !visible) return;
+  if (!EnsureDcTarget()) return;
   int pw = std::max(1, (int)std::ceil(w * G.scale)), ph = std::max(1, (int)std::ceil(h * G.scale));
   if (!memdc) memdc = CreateCompatibleDC(nullptr);
   if (pw != dibW || ph != dibH) {
@@ -127,11 +141,12 @@ void Surface::Render() {
     bi.bmiHeader = {sizeof(BITMAPINFOHEADER), pw, -ph, 1, 32, BI_RGB};
     void* bits = nullptr;
     dib = CreateDIBSection(memdc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (!dib) { dibW = dibH = 0; return; }  // GDI memory pressure: skip this frame rather than SelectObject(NULL)
     SelectObject(memdc, dib);
     dibW = pw; dibH = ph;
   }
   RECT rc{0, 0, pw, ph};
-  g_dcrt->BindDC(memdc, &rc);
+  if (FAILED(g_dcrt->BindDC(memdc, &rc))) return;
   g_dcrt->BeginDraw();
   g_dcrt->SetTransform(D2D1::Matrix3x2F::Identity());
   g_dcrt->Clear(D2D1::ColorF(0, 0, 0, 0));
@@ -141,7 +156,7 @@ void Surface::Render() {
   Paint(g_dcrt);
   g_painting = nullptr;
   HRESULT hr = g_dcrt->EndDraw();
-  if (hr == D2DERR_RECREATE_TARGET) { GfxBindTarget(g_dcrt); return; }
+  if (hr == D2DERR_RECREATE_TARGET) { g_dcrt->Release(); g_dcrt = nullptr; return; }  // EnsureDcTarget rebuilds it
   POINT dst{int(std::lround(x * G.scale)), int(std::lround(y * G.scale))}, src{0, 0};
   SIZE sz{pw, ph};
   BLENDFUNCTION bf{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
