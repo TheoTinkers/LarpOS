@@ -843,7 +843,7 @@ static void Squircle(D2DRT* rt, RectF r, unsigned c1, unsigned c2) {
   Com<ID2D1LinearGradientBrush> g;
   NewGradient(rt, D2D1::Point2F(0, r.top), D2D1::Point2F(0, r.bottom), {{0.f, RGBAf(c1)}, {1.f, RGBAf(c2)}}, g);
   ID2D1Geometry* sq = SquircleGeomNew(r);
-  if (sq && g) { rt->FillGeometry(sq, g); sq->Release(); }
+  if (sq) { if (g) rt->FillGeometry(sq, g); sq->Release(); }
 }
 static void IconGloss(D2DRT* rt, RectF r) {
   float s = r.right - r.left;
@@ -855,7 +855,7 @@ static void IconGloss(D2DRT* rt, RectF r) {
   // Hairline outer edge keeps white icons (Calendar, Notes, Reminders) defined on light glass, as macOS 27 does.
   ID2D1Geometry* edge = SquircleGeomNew(r);
   if (edge) { rt->DrawGeometry(edge, Brush(rt, D2D1::ColorF(0, 0, 0, 0.10f)), std::max(0.75f, s / 96.f)); edge->Release(); }
-  if (sq && g) { rt->DrawGeometry(sq, g, std::max(1.f, s / 64.f)); sq->Release(); }
+  if (sq) { if (g) rt->DrawGeometry(sq, g, std::max(1.f, s / 64.f)); sq->Release(); }
 }
 static D2D1_POINT_2F P(float x, float y) { return D2D1::Point2F(x, y); }
 static void Poly(D2DRT* rt, std::initializer_list<D2D1_POINT_2F> pts, D2D1_COLOR_F c) {
