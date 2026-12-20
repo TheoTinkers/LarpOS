@@ -3,6 +3,10 @@
 #include "../src/shell.cpp"
 #include "../src/finder.cpp"
 #include <cstdio>
+#include <filesystem>
+#include <physicalmonitorenumerationapi.h>
+#include <highlevelmonitorconfigurationapi.h>
+#pragma comment(lib, "dxva2.lib")
 
 HINSTANCE g_inst;
 bool g_snapshot = true;
@@ -630,6 +634,111 @@ int wmain() {
     for (auto& k : kinds) {
       BtKind got = BtClassify(k.name, k.maj, k.min, k.app, k.pid, k.audio);
       Check(got == k.want, k.tag, std::wstring(k.name) + L" -> " + std::to_wstring((int)got));
+    }
+  }
+
+  // ---- Shadow margins pass the mouse through (GitHub #10): body = HTCLIENT, margin = HTTRANSPARENT ----
+  {
+    auto hit = [](Surface& s, float mx, float my) { return s.OnNcHit(mx, my); };
+    s_cc.w = 330 + s_cc.M * 2; s_cc.h = 500;
+    Check(hit(s_cc, s_cc.M + 20, s_cc.M + 20) == HTCLIENT, "hit.cc_body");
+    Check(hit(s_cc, 4, 100) == HTTRANSPARENT && hit(s_cc, 100, s_cc.h - 4) == HTTRANSPARENT, "hit.cc_shadow_margin");
+    s_nc.w = s_nc.CW + s_nc.M * 2; s_nc.h = 1040; s_nc.contentBottom = 600;
+    Check(hit(s_nc, s_nc.M + 40, 300) == HTCLIENT, "hit.nc_widgets");
+    Check(hit(s_nc, s_nc.M + 2, s_nc.M - 8) == HTCLIENT, "hit.nc_close_dot_corner");
+    Check(hit(s_nc, s_nc.M + 40, 900) == HTTRANSPARENT, "hit.nc_below_last_widget");
+    s_nc.contentBottom = 0;
+    Check(hit(s_nc, s_nc.M + 40, 900) == HTCLIENT, "hit.nc_unpainted_keeps_window");
+    s_banner.w = 360 + s_banner.M * 2; s_banner.h = 80 + s_banner.M * 2;
+    Check(hit(s_banner, s_banner.M + 50, s_banner.M + 30) == HTCLIENT && hit(s_banner, s_banner.M - 6, s_banner.M - 6) == HTCLIENT, "hit.banner_card_and_dot");
+    Check(hit(s_banner, s_banner.w - 4, s_banner.h - 4) == HTTRANSPARENT, "hit.banner_shadow");
+    s_spot.w = s_spot.BW + s_spot.M * 2; s_spot.h = s_spot.WH; s_spot.q.clear(); s_spot.res.clear(); s_spot.apps = false; s_spot.hasCalc = false;
+    Check(hit(s_spot, s_spot.M + 100, s_spot.M + 20) == HTCLIENT, "hit.spotlight_bar");
+    Check(hit(s_spot, s_spot.M + 100, s_spot.PT() + 40) == HTTRANSPARENT, "hit.spotlight_empty_below_bar");
+    s_spot.apps = true;
+    Check(hit(s_spot, s_spot.M + 100, s_spot.PT() + 40) == HTCLIENT, "hit.spotlight_apps_panel");
+    s_spot.apps = false;
+    s_preview.w = 400; s_preview.h = 220;
+    Check(hit(s_preview, 200, 100) == HTCLIENT && hit(s_preview, 200, 212) == HTTRANSPARENT, "hit.preview_panel_vs_shadow");
+  }
+
+  // ---- Jumbo-list icons that are a small picture in a 256 px canvas fall back to 48 px (GitHub #11) ----
+  {
+    auto cornerOnly = [](HICON hi) {
+      ICONINFO ii{}; BITMAP bm{};
+      if (!GetIconInfo(hi, &ii)) return false;
+      bool corner = false;
+      if (GetObject(ii.hbmColor, sizeof(bm), &bm) && bm.bmWidth >= 96) {
+        BITMAPINFO bi{}; bi.bmiHeader = {sizeof(BITMAPINFOHEADER), bm.bmWidth, -bm.bmHeight, 1, 32, BI_RGB};
+        std::vector<DWORD> px(size_t(bm.bmWidth) * bm.bmHeight);
+        HDC dc = GetDC(nullptr); GetDIBits(dc, ii.hbmColor, 0, bm.bmHeight, px.data(), &bi, DIB_RGB_COLORS); ReleaseDC(nullptr, dc);
+        corner = true;
+        for (int y = 0; y < bm.bmHeight && corner; y++)
+          for (int x = y < 48 ? 48 : 0; x < bm.bmWidth; x++) if (px[size_t(y) * bm.bmWidth + x]) { corner = false; break; }
+      }
+      DeleteObject(ii.hbmColor); DeleteObject(ii.hbmMask);
+      return corner;
+    };
+    int total = 0, cornered = 0, bad = 0;
+    std::wstring badName;
+    for (KNOWNFOLDERID id : {FOLDERID_CommonPrograms, FOLDERID_Programs}) {
+      PWSTR root = nullptr;
+      if (FAILED(SHGetKnownFolderPath(id, 0, nullptr, &root))) continue;
+      std::error_code ec;
+      for (auto it = std::filesystem::recursive_directory_iterator(root, ec); !ec && it != std::filesystem::recursive_directory_iterator(); it.increment(ec)) {
+        if (it->path().extension() != L".lnk") continue;
+        SHFILEINFOW fi{};
+        if (!SHGetFileInfoW(it->path().c_str(), 0, &fi, sizeof(fi), SHGFI_SYSICONINDEX)) continue;
+        total++;
+        IImageList* il = nullptr; HICON raw = nullptr;
+        if (SUCCEEDED(SHGetImageList(SHIL_JUMBO, IID_IImageList, (void**)&il))) { il->GetIcon(fi.iIcon, ILD_TRANSPARENT, &raw); il->Release(); }
+        if (raw) { cornered += cornerOnly(raw); DestroyIcon(raw); }
+        if (HICON hi = SysIconLarge(fi.iIcon)) { if (cornerOnly(hi)) { bad++; badName = it->path().filename(); } DestroyIcon(hi); }
+      }
+      CoTaskMemFree(root);
+    }
+    Check(total > 0 && bad == 0, "icons.jumbo_never_corner_only",
+          std::to_wstring(total) + L" shortcuts, " + std::to_wstring(cornered) + L" corner-only in the jumbo list" + (bad ? L", still small: " + badName : L""));
+  }
+
+  // ---- External monitor brightness over DDC/CI (GitHub #9): LarpOS's worker writes, the monitor itself confirms ----
+  {
+    // Level of the first DDC/CI monitor read straight from the monitor through dxva2, independent of syscontrols.cpp.
+    auto monitorLevel = [] {
+      int level = -1;
+      EnumDisplayMonitors(nullptr, nullptr, [](HMONITOR m, HDC, LPRECT, LPARAM lp) -> BOOL {
+        int& out = *(int*)lp;
+        DWORD n = 0;
+        if (out >= 0 || !GetNumberOfPhysicalMonitorsFromHMONITOR(m, &n) || !n) return TRUE;
+        std::vector<PHYSICAL_MONITOR> pm(n);
+        if (!GetPhysicalMonitorsFromHMONITOR(m, n, pm.data())) return TRUE;
+        for (auto& p : pm) {
+          DWORD lo = 0, cur = 0, hi = 0;
+          if (out < 0 && GetMonitorBrightness(p.hPhysicalMonitor, &lo, &cur, &hi) && hi > lo) out = int((cur - lo) * 100 / (hi - lo));
+        }
+        DestroyPhysicalMonitors(n, pm.data());
+        return TRUE;
+      }, (LPARAM)&level);
+      return level;
+    };
+    BrightnessRefresh();
+    std::vector<std::pair<std::wstring, int>> ext;
+    for (int i = 0; i < 40 && (ext = ExternalDisplays()).empty(); i++) Sleep(100);
+    if (ext.empty()) wprintf(L"SKIP  ddc.* (no DDC/CI monitor beside a built-in panel)\n");
+    else {
+      int l0 = ext[0].second, target = l0 > 50 ? l0 - 10 : l0 + 10, got = -1, back = -1;
+      ULONGLONG t0 = GetTickCount64();
+      ExternalBrightnessSet(0, target);
+      for (int i = 0; i < 40 && (got = monitorLevel()) != target; i++) Sleep(100);
+      ULONGLONG ms = GetTickCount64() - t0;
+      ExternalBrightnessSet(0, l0);
+      for (int i = 0; i < 40 && (back = monitorLevel()) != l0; i++) Sleep(100);
+      Check(got == target, "ddc.external_slider_sets_monitor",
+            ext[0].first + L": " + std::to_wstring(l0) + L"% -> " + std::to_wstring(got) + L"% (wanted " + std::to_wstring(target) + L"%) in " + std::to_wstring(ms) + L" ms");
+      Check(back == l0, "ddc.external_level_restored", std::to_wstring(back) + L"%");
+      BrightnessRefresh();
+      for (int i = 0; i < 20; i++) { ext = ExternalDisplays(); if (!ext.empty() && ext[0].second == l0) break; Sleep(100); }
+      Check(!ext.empty() && ext[0].second == l0, "ddc.rescan_reads_monitor_level", ext.empty() ? L"monitor gone" : std::to_wstring(ext[0].second) + L"%");
     }
   }
 
