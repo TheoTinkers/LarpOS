@@ -160,6 +160,8 @@ extern std::vector<Surface*> g_surfaces;
 extern Surface* g_painting;  // surface whose Paint() is running, null in --snapshot/--bench
 bool BackdropAvailable();
 void BackdropSync(Surface* s, int px, int py, int pw, int ph);
+void BackdropCommit();
+void BackdropAfterUlw();
 void BackdropFollow(Surface* s);
 void BackdropHide(Surface* s);
 // Lensed glass over other apps from Windows Graphics Capture (capture.cpp); the DWM backdrop is the fallback.

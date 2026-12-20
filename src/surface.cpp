@@ -186,10 +186,13 @@ void Surface::Render() {
   POINT dst{int(std::lround(x * G.scale)), int(std::lround(y * G.scale))}, src{0, 0};
   SIZE sz{pw, ph};
   BLENDFUNCTION bf{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
+  // Glass backdrop first and committed, so DWM gets it and the layered window in the same frame (#12).
+  BackdropSync(this, dst.x, dst.y, pw, ph);
+  BackdropCommit();
   s_selfMove = true;
   UpdateLayeredWindow(hwnd, nullptr, &dst, &sz, memdc, &src, 0, &bf, ULW_ALPHA);
   s_selfMove = false;
-  BackdropSync(this, dst.x, dst.y, pw, ph);
+  BackdropAfterUlw();
 }
 
 void RenderAll() {

@@ -27,6 +27,7 @@ namespace wgd = winrt::Windows::Graphics::DirectX;
 
 bool g_captureGlass = true;  // --no-capture-glass: DWM blur without lensing over other apps (A/B, screen sharing)
 void BackdropCaptureFrame(const std::vector<RECT>& dirty, bool all);  // backdrop.cpp
+void BackdropWriteStats(FILE* f);                                      // backdrop.cpp
 
 namespace {
 std::mutex s_mx;  // guards the pending frame and its dirty rects (frame-pool thread vs. main thread)
@@ -166,6 +167,7 @@ void CaptureStop() {
               s_st.skipped, s_st.draws ? s_st.drawMs / s_st.draws : 0.0, s_st.maxDrawMs, ex, fail);
       fprintf(f, "frames_all_dirty,%u\ndirty_rects,%u\nlast_dirty_rect,%ld,%ld,%ld,%ld\n", s_st.allFrames, s_st.rects,
               s_st.lastRect.left, s_st.lastRect.top, s_st.lastRect.right, s_st.lastRect.bottom);
+      BackdropWriteStats(f);
       fclose(f);
     }
   }

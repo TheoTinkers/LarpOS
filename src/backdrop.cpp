@@ -1,9 +1,12 @@
 // Liquid Glass backdrop for shell surfaces that float over other apps (Dock, menus, Spotlight, Control Center,
-// About). DWM blurs whatever is really behind the surface through a Windows.UI.Composition host backdrop brush.
-// The brush lives in a click-through companion window kept directly below the surface's layered window, with one
-// rounded sprite per Glass() call; the layered window on top adds tint, sheen and the specular rim.
+// About). It lives in a click-through companion window kept directly below the surface's layered window; the
+// layered window on top adds tint, sheen and the specular rim.
+// Lensed glass (the normal case): Direct2D bends the captured screen pixels (capture.cpp) into one DirectComposition
+// surface covering every shape. Fallback (no capture yet, a display the capture doesn't cover): DWM blurs whatever is
+// really behind through a Windows.UI.Composition host backdrop brush, one rounded sprite per Glass() call.
 #include "common.h"
 #include <dwmapi.h>
+#include <dcomp.h>
 #include <DispatcherQueue.h>
 #include <windows.ui.composition.interop.h>
 #include <winrt/Windows.Foundation.h>
@@ -23,11 +26,11 @@ struct Backdrop {
   std::vector<wuc::SpriteVisual> sprites;
   std::vector<GlassShape> shapes;
   RECT rc{};
-  // Lensed glass from captured screen pixels (capture.cpp), drawn by Direct2D into one surface covering every shape.
   bool lens = false, stale = false;
   bool offCapture = false;  // on a display the capture doesn't cover (only the main one is captured): DWM glass
-  wuc::SpriteVisual lensSprite{nullptr};
-  wuc::CompositionDrawingSurface lensSurf{nullptr};
+  winrt::com_ptr<IDCompositionTarget> lensTarget;
+  winrt::com_ptr<IDCompositionVisual2> lensVisual;
+  winrt::com_ptr<IDCompositionVirtualSurface> lensSurf;
   RECT box{};  // window pixels covered by lensSurf
   unsigned selfUntil = 0;  // CaptureFrameSeq() up to which dirty rects inside box are our own redraw
 };
@@ -35,9 +38,48 @@ struct Backdrop {
 winrt::Windows::System::DispatcherQueueController s_queue{nullptr};
 wuc::Compositor s_comp{nullptr};
 wuc::CompositionBrush s_brush{nullptr};
-wuc::CompositionGraphicsDevice s_gd{nullptr};
 int s_state = 0;  // 0 not tried, 1 ready, -1 unavailable (glass falls back to the blurred wallpaper)
 std::unordered_map<Surface*, Backdrop> s_bd;
+
+// Issue #12: the lens used to be a Windows.UI.Composition surface, which commits from its dispatcher queue once the
+// thread is idle. While the Dock re-renders on every mouse move that commit waited behind the renders (a forced
+// RequestCommitAsync measured 0.8 s on average), so the pill moved over the previous frame's backdrop. The lens is
+// now a DirectComposition surface; Surface::Render commits it (synchronous) right before UpdateLayeredWindow, so DWM
+// gets both in the same frame. The host backdrop fallback has no DirectComposition equivalent and can still trail.
+winrt::com_ptr<IDCompositionDesktopDevice> s_dc;
+int s_dcState = 0;      // 0 not tried, 1 ready, -1 unavailable (lens off: DWM host backdrop only)
+bool s_dirty = false;   // lens changes not yet committed
+int s_measure = -1;     // LARPOS_GLASS_STATS set: time each commit against the layered-window update
+LONGLONG s_commitAt = 0;
+struct SyncStats { unsigned n = 0, vb[3] = {}; double ms = 0, maxMs = 0; } s_ss;
+
+LONGLONG Qpc() { LARGE_INTEGER t; QueryPerformanceCounter(&t); return t.QuadPart; }
+double QpcMs(LONGLONG d) { static LARGE_INTEGER f{}; if (!f.QuadPart) QueryPerformanceFrequency(&f); return d * 1000.0 / f.QuadPart; }
+// DWM refreshes (vblanks) between two QPC times; 0 means both reached DWM in time for the same frame.
+int VblanksBetween(LONGLONG a, LONGLONG b) {
+  DWM_TIMING_INFO ti{sizeof(ti)};
+  if (FAILED(DwmGetCompositionTimingInfo(nullptr, &ti)) || !ti.qpcRefreshPeriod) return 0;
+  LONGLONG p = (LONGLONG)ti.qpcRefreshPeriod, v = (LONGLONG)ti.qpcVBlank;
+  auto idx = [&](LONGLONG t) { LONGLONG d = t - v; return d >= 0 ? d / p : -((-d - 1) / p) - 1; };
+  return (int)std::max<LONGLONG>(0, idx(b) - idx(a));
+}
+
+bool EnsureDComp() {
+  if (s_dcState) return s_dcState == 1;
+  s_dcState = -1;
+  ID2D1Device* d = CaptureD2DDevice();
+  if (!d) { s_dcState = 0; return false; }  // capture not up yet: try again later
+  if (FAILED(DCompositionCreateDevice2(d, __uuidof(IDCompositionDesktopDevice), s_dc.put_void()))) return false;
+  s_dcState = 1;
+  return true;
+}
+
+void CommitLens() {
+  if (!s_dirty || !s_dc) return;
+  s_dirty = false;
+  s_dc->Commit();
+  s_commitAt = Qpc();
+}
 
 LRESULT CALLBACK BackdropProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
   switch (m) {
@@ -101,30 +143,15 @@ void Drop(Surface* s) {
   s_bd.erase(it);
 }
 
-bool EnsureGraphicsDevice() {
-  if (s_gd) return true;
-  ID2D1Device* d = CaptureD2DDevice();
-  if (!d) return false;
-  try {
-    auto interop = s_comp.as<ABI::Windows::UI::Composition::ICompositorInterop>();
-    winrt::check_hresult(interop->CreateGraphicsDevice(
-        d, reinterpret_cast<ABI::Windows::UI::Composition::ICompositionGraphicsDevice**>(winrt::put_abi(s_gd))));
-  } catch (...) {
-    return false;
-  }
-  return true;
-}
-
 // Bends and frosts the captured pixels behind each shape into the lens surface; wx, wy = window origin on screen.
 void DrawLens(Backdrop& b, int wx, int wy) {
   if (!b.lens || !b.lensSurf) return;
   LARGE_INTEGER f, t0, t1;
   QueryPerformanceFrequency(&f);
   QueryPerformanceCounter(&t0);
-  auto interop = b.lensSurf.as<ABI::Windows::UI::Composition::ICompositionDrawingSurfaceInterop>();
   Com<ID2D1DeviceContext> dc;
   POINT off{};
-  if (FAILED(interop->BeginDraw(nullptr, __uuidof(ID2D1DeviceContext), (void**)&dc, &off))) return;
+  if (FAILED(b.lensSurf->BeginDraw(nullptr, __uuidof(ID2D1DeviceContext), (void**)&dc, &off))) return;
   int w = b.box.right - b.box.left, h = b.box.bottom - b.box.top;
   dc->SetDpi(96.f, 96.f);  // everything here is in pixels
   dc->SetTransform(D2D1::Matrix3x2F::Identity());
@@ -156,49 +183,53 @@ void DrawLens(Backdrop& b, int wx, int wy) {
     dc->PopLayer();
   }
   dc->PopAxisAlignedClip();
-  interop->EndDraw();
+  b.lensSurf->EndDraw();
+  s_dirty = true;
   b.selfUntil = CaptureFrameSeq() + 2;
   QueryPerformanceCounter(&t1);
   CaptureNoteDraw((t1.QuadPart - t0.QuadPart) * 1000.0 / f.QuadPart);
 }
 
-void SetLensMode(Backdrop& b, const std::vector<GlassShape>& shapes) {
-  auto kids = b.root.Children();
-  for (auto& sp : b.sprites) kids.Remove(sp);
-  b.sprites.clear();
+bool SetLensMode(Backdrop& b, const std::vector<GlassShape>& shapes) {
   RECT box{LONG_MAX, LONG_MAX, LONG_MIN, LONG_MIN};
   for (auto& g : shapes) {
     box.left = std::min(box.left, (LONG)std::floor(g.l)); box.top = std::min(box.top, (LONG)std::floor(g.t));
     box.right = std::max(box.right, (LONG)std::ceil(g.r)); box.bottom = std::max(box.bottom, (LONG)std::ceil(g.b));
   }
-  winrt::Windows::Graphics::SizeInt32 sz{std::max(1L, box.right - box.left), std::max(1L, box.bottom - box.top)};
-  if (!b.lensSurf) {
-    b.lensSurf = s_gd.CreateDrawingSurface2(sz, winrt::Windows::Graphics::DirectX::DirectXPixelFormat::B8G8R8A8UIntNormalized,
-                                            winrt::Windows::Graphics::DirectX::DirectXAlphaMode::Premultiplied);
-    b.lensSprite = s_comp.CreateSpriteVisual();
-    auto brush = s_comp.CreateSurfaceBrush(b.lensSurf);
-    brush.Stretch(wuc::CompositionStretch::None);
-    brush.HorizontalAlignmentRatio(0); brush.VerticalAlignmentRatio(0);
-    b.lensSprite.Brush(brush);
-    kids.InsertAtTop(b.lensSprite);
-  } else if (sz.Width != b.box.right - b.box.left || sz.Height != b.box.bottom - b.box.top) {
-    b.lensSurf.as<ABI::Windows::UI::Composition::ICompositionDrawingSurfaceInterop>()->Resize({sz.Width, sz.Height});
+  UINT w = (UINT)std::max(1L, box.right - box.left), h = (UINT)std::max(1L, box.bottom - box.top);
+  if (!b.lensTarget) {  // topmost target: the Windows.UI.Composition target on this window is the non-topmost one
+    winrt::com_ptr<IDCompositionTarget> target;
+    winrt::com_ptr<IDCompositionVisual2> visual;
+    if (FAILED(s_dc->CreateTargetForHwnd(b.hwnd, TRUE, target.put())) || FAILED(s_dc->CreateVisual(visual.put())) ||
+        FAILED(target->SetRoot(visual.get())))
+      return false;
+    b.lensTarget = target; b.lensVisual = visual;
   }
-  b.box = {box.left, box.top, box.left + sz.Width, box.top + sz.Height};
-  b.lensSprite.Offset({(float)box.left, (float)box.top, 0.f});
-  b.lensSprite.Size({(float)sz.Width, (float)sz.Height});
+  if (!b.lensSurf) {
+    if (FAILED(s_dc->CreateVirtualSurface(w, h, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_ALPHA_MODE_PREMULTIPLIED, b.lensSurf.put())))
+      return false;
+    b.lensVisual->SetContent(b.lensSurf.get());
+  } else if ((LONG)w != b.box.right - b.box.left || (LONG)h != b.box.bottom - b.box.top) {
+    if (FAILED(b.lensSurf->Resize(w, h))) return false;
+  }
+  b.box = {box.left, box.top, box.left + (LONG)w, box.top + (LONG)h};
+  b.lensVisual->SetOffsetX((float)box.left);
+  b.lensVisual->SetOffsetY((float)box.top);
   b.lens = true;
+  s_dirty = true;
+  return true;
 }
 
 void UpdateShapes(Backdrop& b, const std::vector<GlassShape>& shapes) {
   auto kids = b.root.Children();
-  bool lens = !shapes.empty() && shapes[0].disp > 0 && !b.offCapture && EnsureGraphicsDevice();
+  bool lens = !shapes.empty() && shapes[0].disp > 0 && !b.offCapture && EnsureDComp() && SetLensMode(b, shapes);
   if (lens) {
-    try { SetLensMode(b, shapes); } catch (...) { lens = false; }
-  }
-  if (!lens && b.lensSprite) {
-    kids.Remove(b.lensSprite);
-    b.lensSprite = nullptr; b.lensSurf = nullptr; b.box = {};
+    for (auto& sp : b.sprites) kids.Remove(sp);
+    b.sprites.clear();
+  } else if (b.lensSurf) {
+    b.lensVisual->SetContent(nullptr);
+    b.lensSurf = nullptr; b.box = {};
+    s_dirty = true;
   }
   b.lens = lens;
   while (!lens && b.sprites.size() < shapes.size()) {
@@ -234,6 +265,7 @@ void UpdateShapes(Backdrop& b, const std::vector<GlassShape>& shapes) {
   }
   SetWindowRgn(b.hwnd, rgn, FALSE);  // the system owns rgn now
   b.shapes = shapes;
+  s_dirty = true;
 }
 }  // namespace
 
@@ -247,6 +279,29 @@ bool BackdropAvailable() {
   return s_state == 1;
 }
 
+// Surface::Render, after BackdropSync and right before UpdateLayeredWindow: send this render's lens to DWM now.
+void BackdropCommit() {
+  if (s_measure < 0) s_measure = GetEnvironmentVariableW(L"LARPOS_GLASS_STATS", nullptr, 0) > 0;
+  s_commitAt = 0;
+  CommitLens();
+}
+
+// Right after UpdateLayeredWindow, with LARPOS_GLASS_STATS: whether the lens commit and the layered window reached
+// DWM in time for the same frame.
+void BackdropAfterUlw() {
+  if (s_measure != 1 || !s_commitAt) return;
+  LONGLONG ulw = Qpc();
+  double ms = QpcMs(ulw - s_commitAt);
+  s_ss.n++; s_ss.ms += ms; s_ss.maxMs = std::max(s_ss.maxMs, ms);
+  s_ss.vb[std::min(2, VblanksBetween(s_commitAt, ulw))]++;
+  s_commitAt = 0;
+}
+
+void BackdropWriteStats(FILE* f) {
+  fprintf(f, "lens_commits_before_ulw,%u\ncommit_to_ulw_avg_ms,%.3f\ncommit_to_ulw_max_ms,%.3f\n"
+             "ulw_same_frame,%u\nulw_1_frame_later,%u\nulw_2plus_frames_later,%u\n",
+          s_ss.n, s_ss.n ? s_ss.ms / s_ss.n : 0.0, s_ss.maxMs, s_ss.vb[0], s_ss.vb[1], s_ss.vb[2]);
+}
 void BackdropSync(Surface* s, int px, int py, int pw, int ph) {
   if (s_state != 1) return;
   if (s->glass.empty()) { BackdropHide(s); return; }
@@ -304,6 +359,7 @@ void BackdropCaptureFrame(const std::vector<RECT>& dirtyIn, bool all) {
     if (hit) DrawLens(b, b.rc.left, b.rc.top);
     else CaptureNoteSkip();
   }
+  CommitLens();
 }
 
 void BackdropFollow(Surface* s) {
@@ -317,6 +373,7 @@ void BackdropFollow(Surface* s) {
   if (it->second.lens && (!wasShown || !EqualRect(&wr, &it->second.rc) || it->second.stale)) {
     DrawLens(it->second, wr.left, wr.top);  // what is behind may have changed while it was hidden or elsewhere
     it->second.stale = false;
+    CommitLens();
   }
   it->second.rc = wr;
   SetWindowPos(it->second.hwnd, s->hwnd, wr.left, wr.top, wr.right - wr.left, wr.bottom - wr.top,
