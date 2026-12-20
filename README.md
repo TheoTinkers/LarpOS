@@ -104,8 +104,6 @@ Screenshots of each feature, in light and dark mode, are in [docs/FEATURES.md](d
 
 - Glass over other windows uses DWM's host backdrop blur (`src/backdrop.cpp`, Windows 11 22000+ with transparency effects on). Its blur radius is fixed by Windows, and it can trail the Dock's magnification by one frame. With transparency effects off it falls back to the blurred wallpaper; toggling the setting needs a restart.
 - Edge refraction (the lens band and rim highlight in `src/gfx.cpp`) shows in Finder and in snapshots. On some PCs Windows rejects the host backdrop as the lens input, and then the Dock, menus, Spotlight and Control Center show blur without the edge bending.
-- Window shadows on layered windows still catch clicks in their margin.
 - Multiple monitors are supported (menu bar on each screen; the Dock follows the pointer). DPI is read once at start, so changing the display scale while it runs needs a restart.
 - No Mission Control, desktop icons, Finder column view, or drag and drop yet. Widgets can't be added or removed, and the Calendar widget shows no events.
 - Display brightness on external monitors (DDC/CI) is untested.
-- Some Start-menu shortcuts return small icons from the jumbo image list, so they look tiny in Spotlight.
