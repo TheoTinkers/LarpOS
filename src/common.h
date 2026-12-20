@@ -114,6 +114,7 @@ void DrawEmblem(D2DRT* rt, RectF r, D2D1_COLOR_F c);
 void DrawWifi(D2DRT* rt, float cx, float cy, float size, D2D1_COLOR_F c);       // SF-style menu bar symbol
 void DrawMagnifier(D2DRT* rt, float cx, float cy, float size, D2D1_COLOR_F c);  // SF-style search symbol
 ID2D1Bitmap* HIconBitmap(D2DRT* rt, HICON icon);
+HICON SysIconLarge(int index);  // system image list icon at up to 256 px, never a small picture in a big canvas
 
 // ---------- Layered surfaces ----------
 struct Surface {
@@ -147,12 +148,14 @@ struct Surface {
   bool sysBackdrop = true;
   std::vector<GlassShape> glass;  // filled by Glass() during Render()
   bool capGlass = false;          // this Render() asked the backdrop for captured, lensed glass (capture.cpp)
+  void Destroy();                 // window, backdrop and bitmap; only for unwinding a failed CreateShell
  private:
   HDC memdc = nullptr;
   HBITMAP dib = nullptr;
   int dibW = 0, dibH = 0;
 };
 void RenderAll();
+void DestroySurfaces();  // every Surface::Destroy(); main.cpp's CreateShell failure path
 extern std::vector<Surface*> g_surfaces;
 extern Surface* g_painting;  // surface whose Paint() is running, null in --snapshot/--bench
 bool BackdropAvailable();

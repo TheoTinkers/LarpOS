@@ -864,6 +864,7 @@ struct WindowPreview : Surface {
   float PanelW() const { return P * 2 + N() * cw + std::max(0, N() - 1) * CG; }
   float PanelH() const { return P * 2 + TH + IH + 8; }
   RectF Panel() const { return RF(M, M, w - M, h - M); }
+  LRESULT OnNcHit(float mx, float my) override { return InRect(Panel(), mx, my) ? HTCLIENT : HTTRANSPARENT; }
   RectF CardRect(int i) const { float l = M + P + i * (cw + CG); return RF(l, M + P, l + cw, M + P + TH + IH + 8); }
   RectF ThumbArea(int i) const { RectF c = CardRect(i); return RF(c.left + 8, c.top + TH, c.right - 8, c.top + TH + IH); }
   RectF CloseRect(int i) const { RectF c = CardRect(i); return RF(c.right - 28, c.top + 6, c.right - 8, c.top + 26); }
@@ -1877,14 +1878,8 @@ struct Spotlight : Surface {
     if (it != icons.end()) return it->second;
     SHFILEINFOW fi{};
     ID2D1Bitmap* b = nullptr;
-    if (SHGetFileInfoW(path.c_str(), 0, &fi, sizeof(fi), SHGFI_SYSICONINDEX)) {
-      IImageList* il = nullptr;
-      if (SUCCEEDED(SHGetImageList(SHIL_JUMBO, IID_IImageList, (void**)&il))) {
-        HICON hi = nullptr;
-        if (SUCCEEDED(il->GetIcon(fi.iIcon, ILD_TRANSPARENT, &hi)) && hi) { b = HIconBitmap(rt, hi); DestroyIcon(hi); }
-        il->Release();
-      }
-    }
+    if (SHGetFileInfoW(path.c_str(), 0, &fi, sizeof(fi), SHGFI_SYSICONINDEX))
+      if (HICON hi = SysIconLarge(fi.iIcon)) { b = HIconBitmap(rt, hi); DestroyIcon(hi); }
     icons[path] = b;
     return b;
   }
@@ -1903,6 +1898,13 @@ struct Spotlight : Surface {
     if (ok) rt->PushLayer(D2D1::LayerParameters(D2D1::InfiniteRect(), ring, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE), layer);
     Shadow(rt, a, ra, spread, alpha, dy);
     if (ok) rt->PopLayer();
+  }
+  // The search bar and whichever panel is showing; the rest of the tall window is shadow or empty.
+  LRESULT OnNcHit(float mx, float my) override {
+    if (InRect(RF(M, M, M + BW, M + BH), mx, my)) return HTCLIENT;
+    float rows = (float)res.size() + (hasCalc ? 1 : 0);
+    float bottom = apps ? PT() + AH : (!q.empty() && rows > 0) ? PT() + 34 + rows * 44 + 10 : 0;
+    return bottom > 0 && InRect(RF(M, PT(), M + BW, bottom), mx, my) ? HTCLIENT : HTTRANSPARENT;
   }
   void Paint(D2DRT* rt) override {
     // macOS 27 Spotlight: a clear capsule bar and, once there are results, a separate glass panel 8 px below it.
@@ -2239,6 +2241,7 @@ struct ControlCenter : Surface {
     FillRound(rt, RF(r.left, r.top, std::max(k, r.left + (r.bottom - r.top)), r.bottom), (r.bottom - r.top) / 2, D2D1::ColorF(1, 1, 1, 0.95f));
     Glyph(rt, gl, RF(r.left + 4, r.top, r.left + 28, r.bottom), 12, RGBAf(0x3A3A3C));
   }
+  LRESULT OnNcHit(float mx, float my) override { return InRect(RF(M, M, w - M, h - M), mx, my) ? HTCLIENT : HTTRANSPARENT; }
   void Paint(D2DRT* rt) override {
     btns.clear();
     RectF r = RF(M, M, w - M, h - M);
@@ -3408,6 +3411,12 @@ struct NotificationCenter : Surface {
     btns.push_back({RF(cx - 22, cy - 20, cx + 22, cy + 20), 12, 0, L""});
     if (has && media.canNext) btns.push_back({RF(cx + step - 20, cy - 18, cx + step + 20, cy + 18), 13, 0, L""});
   }
+  // Cards, widgets and the gaps between, plus the close dots over the cards' top-left corners. The window runs to
+  // the bottom of the screen, so everything below the last widget passes clicks through.
+  LRESULT OnNcHit(float mx, float my) override {
+    if (contentBottom <= 0) return HTCLIENT;
+    return InRect(RF(M - 12, M - 12, M + CW + 6, contentBottom + 6), mx, my) ? HTCLIENT : HTTRANSPARENT;
+  }
   void Paint(D2DRT* rt) override {
     cards.clear(); btns.clear();
     D2D1_POINT_2F o = D2D1::Point2F(x, y);
@@ -3615,7 +3624,8 @@ struct Banner : Surface {
     if (InRect(RF(d.left - 2, d.top - 2, d.right + 2, d.bottom + 2), mx, my)) { NotificationDismiss(n.id); Hide(); }
     else if (InRect(r, mx, my)) { unsigned id = n.id; Hide(); NotificationActivate(id); }
   }
-  LRESULT OnNcHit(float mx, float my) override { return HTCLIENT; }
+  // The card plus its close dot, which sits over the top-left corner.
+  LRESULT OnNcHit(float mx, float my) override { return InRect(RF(M - 12, M - 12, w - M, h - M), mx, my) ? HTCLIENT : HTTRANSPARENT; }
   void Present(const Notif& nn) {
     bool again = visible && !closing;
     n = nn;
@@ -4137,11 +4147,21 @@ UINT PrimaryDpi() {
 // A monitor plugged in or removed, "Make this my main display", or a new resolution or scale on the main display.
 // Every surface gets WM_DISPLAYCHANGE / WM_DPICHANGED, so coalesce them and re-lay out once the change settles.
 static UINT_PTR s_displayTimer = 0;
+// App icons are cached in device pixels at the scale they were first drawn at; after a scale change they would draw
+// blurry (scale went up) or needlessly large (scale went down) until a restart.
+static void ResetIconCaches() {
+  s_ghost.bmp = nullptr;  // points into s_spot.icons
+  for (auto* m : {&s_dock.exeIcons, &s_spot.icons}) { for (auto& [k, b] : *m) if (b) b->Release(); m->clear(); }
+  { std::lock_guard l(s_iconMx); for (auto& [k, hb] : s_iconHb) if (hb) DeleteObject(hb); s_iconHb.clear(); }
+  WarmAppIcons();
+}
 static void ApplyDisplayChange() {
   int w = GetSystemMetrics(SM_CXSCREEN), h = GetSystemMetrics(SM_CYSCREEN);
   float sc = PrimaryDpi() / 96.f;
   if (w != G.screenW || h != G.screenH || sc != G.scale) {
+    bool rescaled = sc != G.scale;
     G.screenW = w; G.screenH = h; G.scale = sc;
+    if (rescaled) ResetIconCaches();  // after G.scale, so the warm-up renders at the new size
     if (g_dcrt) g_dcrt->SetDpi(96.f * sc, 96.f * sc);
     CloseMenu(); CloseStatusMenu(); s_preview.Close();
     if (s_cc.visible) { s_cc.Show(false); if (s_cc.hwnd) KillTimer(s_cc.hwnd, 1); }

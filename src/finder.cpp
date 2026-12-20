@@ -204,13 +204,12 @@ struct Finder : Surface {
     ID2D1Bitmap* b = nullptr;
     DWORD flags = SHGFI_SYSICONINDEX | (perFile ? 0 : SHGFI_USEFILEATTRIBUTES);
     if (!it.path.empty() && SHGetFileInfoW(perFile ? it.path.c_str() : (L"x" + ext).c_str(), FILE_ATTRIBUTE_NORMAL, &fi, sizeof(fi), flags)) {
-      IImageList* il = nullptr;
       // List rows use the 32 px icon (crisp at 2x); the grid uses the jumbo one.
-      if (SUCCEEDED(SHGetImageList(mini ? SHIL_LARGE : SHIL_JUMBO, IID_IImageList, (void**)&il))) {
-        HICON hi = nullptr;
-        if (SUCCEEDED(il->GetIcon(fi.iIcon, ILD_TRANSPARENT, &hi)) && hi) { b = HIconBitmap(rt, hi); DestroyIcon(hi); }
-        il->Release();
-      }
+      HICON hi = nullptr;
+      IImageList* il = nullptr;
+      if (!mini) hi = SysIconLarge(fi.iIcon);
+      else if (SUCCEEDED(SHGetImageList(SHIL_LARGE, IID_IImageList, (void**)&il))) { il->GetIcon(fi.iIcon, ILD_TRANSPARENT, &hi); il->Release(); }
+      if (hi) { b = HIconBitmap(rt, hi); DestroyIcon(hi); }
     }
     icons[key] = b;
     return b;

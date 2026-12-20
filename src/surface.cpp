@@ -18,6 +18,29 @@ static bool EnsureDcTarget() {
   return true;
 }
 
+// HTTRANSPARENT only hands the mouse to windows on this thread. Over another app's window, a surface's shadow margin
+// would still take the click, so while the pointer is in the margin the whole window is made click-through
+// (WS_EX_TRANSPARENT) and a short timer turns that off once the pointer is back over the body or gone.
+static const UINT_PTR kPassTimer = 0x7A55;
+static const wchar_t kPassProp[] = L"LarpOS.PassThrough";
+static void PassEnd(HWND h) {
+  KillTimer(h, kPassTimer);
+  if (RemovePropW(h, kPassProp)) SetWindowLongW(h, GWL_EXSTYLE, GetWindowLongW(h, GWL_EXSTYLE) & ~WS_EX_TRANSPARENT);
+}
+static void CALLBACK PassTick(HWND h, UINT, UINT_PTR, DWORD) {
+  auto* s = (Surface*)GetWindowLongPtrW(h, GWLP_USERDATA);
+  POINT p; RECT r;
+  if (!s || !IsWindowVisible(h) || !GetCursorPos(&p) || !GetWindowRect(h, &r) || !PtInRect(&r, p)) { PassEnd(h); return; }
+  if (s->OnNcHit(p.x / G.scale - s->x, p.y / G.scale - s->y) != HTTRANSPARENT) PassEnd(h);
+}
+static void PassBegin(HWND h) {
+  LONG ex = GetWindowLongW(h, GWL_EXSTYLE);
+  if ((ex & WS_EX_TRANSPARENT) || GetCapture() == h) return;  // always click-through already, or mid-drag
+  SetPropW(h, kPassProp, (HANDLE)1);
+  SetWindowLongW(h, GWL_EXSTYLE, ex | WS_EX_TRANSPARENT);
+  SetTimer(h, kPassTimer, 16, PassTick);
+}
+
 static LRESULT CALLBACK SurfaceProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
   auto* s = (Surface*)GetWindowLongPtrW(h, GWLP_USERDATA);
   if (m == WM_NCCREATE) {
@@ -34,8 +57,11 @@ static LRESULT CALLBACK SurfaceProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
       break;
     case WM_NCHITTEST: {
       POINT p{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
-      return s->OnNcHit(p.x / sc - s->x, p.y / sc - s->y);
+      LRESULT hit = s->OnNcHit(p.x / sc - s->x, p.y / sc - s->y);
+      if (hit == HTTRANSPARENT) PassBegin(h);
+      return hit;
     }
+    case WM_DESTROY: PassEnd(h); break;
     case WM_MOUSEMOVE:
       if (!s->hovering) {
         TRACKMOUSEEVENT t{sizeof(t), TME_LEAVE, h, 0};
@@ -168,4 +194,16 @@ void Surface::Render() {
 
 void RenderAll() {
   for (auto* s : g_surfaces) if (s->visible) { s->Layout(); s->Render(); }
+}
+
+void Surface::Destroy() {
+  if (hwnd) { BackdropHide(this); DestroyWindow(hwnd); hwnd = nullptr; }
+  visible = false;
+  if (dib) { DeleteObject(dib); dib = nullptr; }
+  if (memdc) { DeleteDC(memdc); memdc = nullptr; }
+  dibW = dibH = 0;
+}
+void DestroySurfaces() {
+  for (auto* s : g_surfaces) s->Destroy();
+  g_surfaces.clear();
 }

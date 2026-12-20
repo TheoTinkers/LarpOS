@@ -915,15 +915,22 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
   SyncTaskbarSpace(true);
   RestoreAppFullScreens();  // windows a crashed or killed run left without their frame
   SetMinimizeAnimationOff(s_genie);  // with --keep-minimize this only repairs a killed run's change
+  // Set before CreateShell so a crash part-way still unwinds it: DestroyShell only undoes the steps that ran.
+  s_shellCreated = true;
   try {
     CreateShell();
-  } catch (...) {  // a throwing init (WinRT/DirectX) must not leave the taskbar hidden; process exit cleans the rest
+  } catch (...) {
+    // A throwing init (WinRT/DirectX) must not leave the taskbar hidden, nor the menu bar and Dock appbars that
+    // Explorer keeps reserving screen space for, nor the surfaces' windows and GDI bitmaps.
+    try { DestroyShell(); DestroySurfaces(); } catch (...) {}
+    s_shellCreated = false;
+    RestoreAppFullScreens();
     SetMinimizeAnimationOff(false);
     RestoreTaskbar();
+    RemoveTaskbarSpace();
     MessageBoxW(nullptr, L"LarpOS failed to initialise its shell and has quit.", L"LarpOS", MB_ICONERROR);
     return 1;
   }
-  s_shellCreated = true;
   if (s_genie) {
     try { GenieStart(); s_genieStarted = true; } catch (...) {}  // genie is optional; the shell works without it
   }

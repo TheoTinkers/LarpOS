@@ -1,5 +1,6 @@
 #include "common.h"
 #include <d2d1effects_2.h>
+#include <commoncontrols.h>
 #include <map>
 #include <tuple>
 
@@ -806,6 +807,42 @@ ID2D1Bitmap* HIconBitmap(D2DRT* rt, HICON icon) {
   ID2D1Bitmap* bmp = nullptr;
   rt->CreateBitmapFromWicBitmap(conv, nullptr, &bmp);
   return bmp;
+}
+
+// The jumbo (256 px) system image list stores a legacy icon that has no 256 px image as a 32-48 px picture in the
+// top-left corner of a blank 256 px canvas, which draws tiny once scaled into an icon slot (7-Zip, Office tools).
+static bool CornerOnly(HICON hi) {
+  ICONINFO ii{};
+  if (!GetIconInfo(hi, &ii)) return false;
+  bool corner = false;
+  BITMAP bm{};
+  if (ii.hbmColor && GetObject(ii.hbmColor, sizeof(bm), &bm) && bm.bmWidth >= 96 && bm.bmHeight >= 96) {
+    int w = bm.bmWidth, h = bm.bmHeight;
+    BITMAPINFO bi{};
+    bi.bmiHeader = {sizeof(BITMAPINFOHEADER), w, -h, 1, 32, BI_RGB};
+    std::vector<DWORD> px(size_t(w) * h);
+    HDC dc = GetDC(nullptr);
+    int ok = GetDIBits(dc, ii.hbmColor, 0, h, px.data(), &bi, DIB_RGB_COLORS);
+    ReleaseDC(nullptr, dc);
+    if (ok) {
+      corner = true;
+      for (int y = 0; y < h && corner; y++)
+        for (int x = (y < 48 ? 48 : 0); x < w; x++) if (px[size_t(y) * w + x]) { corner = false; break; }
+    }
+  }
+  if (ii.hbmColor) DeleteObject(ii.hbmColor);
+  if (ii.hbmMask) DeleteObject(ii.hbmMask);
+  return corner;
+}
+HICON SysIconLarge(int index) {
+  HICON hi = nullptr;
+  IImageList* il = nullptr;
+  if (SUCCEEDED(SHGetImageList(SHIL_JUMBO, IID_IImageList, (void**)&il))) { il->GetIcon(index, ILD_TRANSPARENT, &hi); il->Release(); }
+  if (hi && CornerOnly(hi)) {
+    DestroyIcon(hi); hi = nullptr;
+    if (SUCCEEDED(SHGetImageList(SHIL_EXTRALARGE, IID_IImageList, (void**)&il))) { il->GetIcon(index, ILD_TRANSPARENT, &hi); il->Release(); }
+  }
+  return hi;
 }
 
 // ---------- Icons (original drawings in the macOS app-icon style) ----------
