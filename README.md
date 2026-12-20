@@ -1,4 +1,4 @@
-﻿# LarpOS
+# LarpOS
 
 A native C++ macOS 27 (Golden Gate)-style desktop shell for Windows 11, written from scratch (Win32 + Direct2D + DirectWrite).
 It replaces the Windows taskbar with a macOS-style menu bar and Dock, and adds Control Center, Notification Center, Spotlight, a Finder and Liquid Glass effects, all driving real Windows features (Wi-Fi, Bluetooth, volume, brightness, media sessions, notifications, startup apps).
@@ -102,7 +102,7 @@ Screenshots of each feature, in light and dark mode, are in [docs/FEATURES.md](d
 
 ## Known gaps (for review)
 
-- Glass over other windows uses DWM's host backdrop blur (`src/backdrop.cpp`, Windows 11 22000+ with transparency effects on). Its blur radius is fixed by Windows, and it can trail the Dock's magnification by one frame. With transparency effects off it falls back to the blurred wallpaper; toggling the setting needs a restart.
+- Glass over other windows bends a Windows Graphics Capture copy of the main screen (`src/capture.cpp`, `src/backdrop.cpp`) and is committed through DirectComposition just before the surface updates, so it keeps up with the Dock's magnification. Where the capture isn't available (before its first frame, or on a second display) it falls back to DWM's host backdrop blur (Windows 11 22000+ with transparency effects on), whose blur radius is fixed by Windows and which can still trail the Dock's magnification by a frame. With transparency effects off it falls back to the blurred wallpaper; toggling the setting needs a restart.
 - Edge refraction (the lens band and rim highlight in `src/gfx.cpp`) shows in Finder and in snapshots. On some PCs Windows rejects the host backdrop as the lens input, and then the Dock, menus, Spotlight and Control Center show blur without the edge bending.
 - Multiple monitors are supported (menu bar on each screen; the Dock follows the pointer). Changing the main display's scale while LarpOS runs re-lays out the menu bar, Dock and app icons without a restart. Every LarpOS surface uses the main display's scale, so on a second display set to a different scale the menu bar, Dock and panels there are drawn at the main display's size.
 - No Mission Control, desktop icons, Finder column view, or drag and drop yet. Widgets can't be added or removed, and the Calendar widget shows no events.
