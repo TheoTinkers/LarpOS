@@ -104,6 +104,6 @@ Screenshots of each feature, in light and dark mode, are in [docs/FEATURES.md](d
 
 - Glass over other windows uses DWM's host backdrop blur (`src/backdrop.cpp`, Windows 11 22000+ with transparency effects on). Its blur radius is fixed by Windows, and it can trail the Dock's magnification by one frame. With transparency effects off it falls back to the blurred wallpaper; toggling the setting needs a restart.
 - Edge refraction (the lens band and rim highlight in `src/gfx.cpp`) shows in Finder and in snapshots. On some PCs Windows rejects the host backdrop as the lens input, and then the Dock, menus, Spotlight and Control Center show blur without the edge bending.
-- Multiple monitors are supported (menu bar on each screen; the Dock follows the pointer). DPI is read once at start, so changing the display scale while it runs needs a restart.
+- Multiple monitors are supported (menu bar on each screen; the Dock follows the pointer). Changing the main display's scale while LarpOS runs re-lays out the menu bar, Dock and app icons without a restart. Every LarpOS surface uses the main display's scale, so on a second display set to a different scale the menu bar, Dock and panels there are drawn at the main display's size.
 - No Mission Control, desktop icons, Finder column view, or drag and drop yet. Widgets can't be added or removed, and the Calendar widget shows no events.
 - Display brightness on external monitors (DDC/CI) is untested.
