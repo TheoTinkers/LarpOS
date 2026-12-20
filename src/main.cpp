@@ -407,7 +407,8 @@ static void WatchTick() {
 struct StartKeyFilter {  // pure decision logic, fed every keyboard event that LarpOS didn't inject itself
   enum Act { Pass, Swallow, Toggle, MaskWinUp, MaskOnly };
   DWORD winVk = 0, lastWin = 0;
-  bool dirty = false, clicked = false, escHeld = false;  // another key / a mouse click while Win was down
+  bool dirty = false, clicked = false;  // another key / a mouse click while Win was down
+  bool escHeld = false;  // another key / a mouse click while Win was down
   Act Key(DWORD vk, bool down, DWORD t, bool ctrl, bool shift, bool alt) {
     if (vk == VK_LWIN || vk == VK_RWIN) {
       if (down) {
@@ -640,8 +641,18 @@ static void WallpaperTick(HWND h) {
 }
 
 // A crashed process can sit in Windows Error Reporting for a while; unhook first so the Win key reaches Start again.
+// Each stage flag below is set only after that stage completed, so a fault during startup never runs restore code
+// against half-initialised state (which turned the original crash into a cascade of second-chance crashes in WER).
+static bool s_keysStarted = false, s_genieStarted = false, s_shellCreated = false;
 static LONG WINAPI CrashFilter(EXCEPTION_POINTERS*) {
-  StartKeysStop(200); GenieStop(); SetMinimizeAnimationOff(false); RestoreTaskbar(); RestoreAppFullScreens(); DestroyShell();
+  try {
+    if (s_keysStarted) StartKeysStop(200);
+    if (s_genieStarted) GenieStop();
+    SetMinimizeAnimationOff(false);
+    RestoreTaskbar();
+    RestoreAppFullScreens();
+    if (s_shellCreated) DestroyShell();
+  } catch (...) {}
   return EXCEPTION_CONTINUE_SEARCH;
 }
 
@@ -744,8 +755,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     else if (a == L"--no-chroma") g_chroma = 0;
     else if (a == L"--no-capture-glass") g_captureGlass = false;
     else if (a == L"--finder-scroll" && i + 1 < argc) { extern float g_finderSnapScroll; g_finderSnapScroll = (float)_wtof(argv[++i]); }
-    else if (a == L"--wallpaper-file" && i + 1 < argc) g_wallpaperFile = argv[++i];
-    else if (a == L"--battery" && i + 2 < argc) {  // snapshots: fake the menu bar battery
+    else if (a == L"--wallpaper-file" && i + 1 < argc) g_wallpaperFile = argv[i++];
+    else if (a == L"--battery" && i + 1 < argc) {  // snapshots: fake the menu bar battery
       extern int g_battSimPct, g_battSimState;
       g_battSimPct = _wtoi(argv[++i]);
       std::wstring st = argv[++i];
@@ -765,7 +776,10 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     }
   }
   SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-  CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+  if (FAILED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED))) {
+    MessageBoxW(nullptr, L"COM failed to initialise.", L"LarpOS", MB_ICONERROR);
+    return 1;
+  }
 
   HANDLE mutex = nullptr;
   if (!g_snapshot) {
@@ -890,6 +904,10 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
   wc.lpfnWndProc = MainProc; wc.hInstance = inst; wc.lpszClassName = L"LarpOSMain";
   RegisterClassExW(&wc);
   HWND main = CreateWindowExW(0, L"LarpOSMain", L"LarpOS", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, inst, nullptr);
+  if (!main) {  // without the message window nobody can restore the taskbar: fail before hiding anything
+    MessageBoxW(nullptr, L"LarpOS could not create its message window.", L"LarpOS", MB_ICONERROR);
+    return 1;
+  }
   SetUnhandledExceptionFilter(CrashFilter);
   s_main = main;
   if (s_hideTaskbar) { SetTaskbarAutoHide(true); SetTaskbarVisible(false); s_taskbarHidden = true; }
@@ -897,8 +915,18 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
   SyncTaskbarSpace(true);
   RestoreAppFullScreens();  // windows a crashed or killed run left without their frame
   SetMinimizeAnimationOff(s_genie);  // with --keep-minimize this only repairs a killed run's change
-  CreateShell();
-  if (s_genie) GenieStart();
+  try {
+    CreateShell();
+  } catch (...) {  // a throwing init (WinRT/DirectX) must not leave the taskbar hidden; process exit cleans the rest
+    SetMinimizeAnimationOff(false);
+    RestoreTaskbar();
+    MessageBoxW(nullptr, L"LarpOS failed to initialise its shell and has quit.", L"LarpOS", MB_ICONERROR);
+    return 1;
+  }
+  s_shellCreated = true;
+  if (s_genie) {
+    try { GenieStart(); s_genieStarted = true; } catch (...) {}  // genie is optional; the shell works without it
+  }
   FullscreenEvents(true);
   CaptureStart(main);
   SetTimer(main, TIMER_WATCH, s_trayWnd ? 2000 : 250, nullptr);  // no taskbar yet: catch Explorer's start quickly
@@ -907,6 +935,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
   // Alt+Space opens Spotlight (Win+Space is reserved by Windows for input switching).
   RegisterHotKey(main, HK_SPOTLIGHT, MOD_ALT | MOD_NOREPEAT, VK_SPACE);
   StartKeysStart();  // also for F11 out of full screen; with --keep-start-menu it leaves the Win key alone
+  s_keysStarted = true;
 
   MSG msg;
   while (GetMessageW(&msg, nullptr, 0, 0) > 0) { TranslateMessage(&msg); DispatchMessageW(&msg); }

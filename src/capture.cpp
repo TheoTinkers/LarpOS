@@ -57,6 +57,7 @@ struct Stats { unsigned msgs = 0, draws = 0, skipped = 0, allFrames = 0, rects =
 double Ms(LARGE_INTEGER a, LARGE_INTEGER b) { LARGE_INTEGER f; QueryPerformanceFrequency(&f); return (b.QuadPart - a.QuadPart) * 1000.0 / f.QuadPart; }
 
 void OnFrame(const wgc::Direct3D11CaptureFramePool& pool) {
+  try {  // every throwing accessor here would otherwise std::terminate the process from this callback thread
   auto frame = pool.TryGetNextFrame();
   if (!frame) return;
   std::vector<RECT> dirty;
@@ -79,10 +80,12 @@ void OnFrame(const wgc::Direct3D11CaptureFramePool& pool) {
   }
   s_frames++;
   if (!s_posted.exchange(true)) PostMessageW(s_notify, WM_APP + 7, 0, 0);
+  } catch (...) {}
 }
 
 void CaptureThread(HMONITOR mon) {
-  winrt::init_apartment(winrt::apartment_type::multi_threaded);
+  try { winrt::init_apartment(winrt::apartment_type::multi_threaded); }
+  catch (...) { s_state = -1; PostMessageW(s_notify, WM_APP + 7, 0, 0); return; }
   wgc::Direct3D11CaptureFramePool pool{nullptr};
   wgc::GraphicsCaptureSession session{nullptr};
   try {
@@ -128,7 +131,7 @@ void CaptureStart(HWND notify) {
   Com<ID3D10Multithread> mt;  // the frame pool uses the device from its own threads
   if (SUCCEEDED(s_ctx->QueryInterface(__uuidof(ID3D10Multithread), (void**)&mt))) mt->SetMultithreadProtected(TRUE);
   Com<IDXGIDevice> dxgi;
-  if (FAILED(s_dev->QueryInterface(__uuidof(IDXGIDevice), (void**)&dxgi)) || FAILED(G.d2d->CreateDevice(dxgi, &s_d2d))) {
+  if (!G.d2d || FAILED(s_dev->QueryInterface(__uuidof(IDXGIDevice), (void**)&dxgi)) || FAILED(G.d2d->CreateDevice(dxgi, &s_d2d))) {
     s_state = -1; return;
   }
   HMONITOR mon = MonitorFromPoint({0, 0}, MONITOR_DEFAULTTOPRIMARY);
@@ -136,8 +139,15 @@ void CaptureStart(HWND notify) {
   GetMonitorInfoW(mon, &mi);
   s_mon = mi.rcMonitor;
   s_quit = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+  if (!s_quit) { s_state = -1; return; }
   s_state = 1;
-  s_thread = std::thread(CaptureThread, mon);
+  try {
+    s_thread = std::thread(CaptureThread, mon);
+  } catch (...) {  // thread-creation failure must not throw out of startup
+    s_state = -1;
+    CloseHandle(s_quit);
+    s_quit = nullptr;
+  }
 }
 
 void CaptureStop() {
@@ -231,8 +241,9 @@ void CaptureOnFrame() {
   LARGE_INTEGER t0, t1;
   QueryPerformanceCounter(&t0);
   Com<ID3D11Texture2D> tex;
-  auto access = frame.Surface().as<::Windows::Graphics::DirectX::Direct3D11::IDirect3DDxgiInterfaceAccess>();
-  if (FAILED(access->GetInterface(__uuidof(ID3D11Texture2D), (void**)&tex))) { frame.Close(); return; }
+  // try_as (not as): .as<>() throws on a raced/closed frame surface, and a throw escaping MainProc terminates the app.
+  auto access = frame.Surface().try_as<::Windows::Graphics::DirectX::Direct3D11::IDirect3DDxgiInterfaceAccess>();
+  if (!access || FAILED(access->GetInterface(__uuidof(ID3D11Texture2D), (void**)&tex))) { frame.Close(); return; }
   D3D11_TEXTURE2D_DESC d;
   tex->GetDesc(&d);
   if (!s_last || d.Width != s_lastW || d.Height != s_lastH) {
@@ -259,7 +270,7 @@ void CaptureOnFrame() {
 
 // --bench: per-frame cost of the capture-glass lens (LensedBackdrop, as DrawLens runs it each frame) on a busy
 // 1920x1080 frame. "before" = the old frost (sigma 14) without chroma; then the new frost without and with chroma.
-// Each batch ends in a 1-pixel readback, so the time covers CPU effect setup and the GPU work.
+// Each batch ends in a  1-pixel readback, so the time covers CPU effect setup and the GPU work.
 void BenchLens(FILE* out) {
   Com<ID3D11Device> dev; Com<ID3D11DeviceContext> ctx; Com<IDXGIDevice> dxgi; Com<ID2D1Device> d2; Com<ID2D1DeviceContext> dc;
   if (FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT, nullptr, 0,

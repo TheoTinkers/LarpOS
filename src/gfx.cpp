@@ -65,7 +65,12 @@ bool GfxInit() {
 static D2DRT* s_brushRT = nullptr;
 static Com<ID2D1SolidColorBrush> s_brush;
 ID2D1SolidColorBrush* Brush(D2DRT* rt, D2D1_COLOR_F c) {
-  if (rt != s_brushRT || !s_brush) { s_brush.reset(); rt->CreateSolidColorBrush(c, &s_brush); s_brushRT = rt; }
+  if (!rt) return nullptr;
+  if (rt != s_brushRT || !s_brush) {
+    s_brush.reset(); s_brushRT = nullptr;
+    if (FAILED(rt->CreateSolidColorBrush(c, &s_brush))) return nullptr;  // a lost device must not AV on SetColor
+    s_brushRT = rt;
+  }
   s_brush->SetColor(c);
   return s_brush;
 }
@@ -131,11 +136,13 @@ void PushClipRound(D2DRT* rt, RectF r, float rad) {
   s_layerXf.push_back(m);
 }
 void PopClipRound(D2DRT* rt) {
+  if (s_layers.empty()) return;  // a failed push must not unbalance the stack
   rt->PopLayer();
   auto [l, g] = s_layers.back();
   s_layers.pop_back();
   s_layerXf.pop_back();
-  l->Release(); g->Release();
+  if (l) l->Release();  // CreateLayer can fail: D2D then manages the layer internally, so only release what we own
+  if (g) g->Release();
 }
 void FillRound(D2DRT* rt, RectF r, float rad, D2D1_COLOR_F c) {
   rt->FillRoundedRectangle(D2D1::RoundedRect(r, rad, rad), Brush(rt, c));
@@ -663,6 +670,7 @@ static std::wstring WindowsWallpaperPath() {
 
 // Decodes path into out (w*h BGRA) placed like Windows does for fit; bg fills any uncovered area.
 static bool LoadPicture(const std::wstring& path, int w, int h, Fit fit, uint32_t bg, std::vector<uint32_t>& out) {
+  try {  // vector allocations are sized from WIC-reported dimensions: a hostile image throws, and that must not crash
   if (path.empty() || !G.wic) return false;
   Com<IWICBitmapDecoder> dec;
   Com<IWICBitmapFrameDecode> frame;
@@ -706,9 +714,11 @@ static bool LoadPicture(const std::wstring& path, int w, int h, Fit fit, uint32_
   for (auto& p : px) p |= 0xFF000000u;  // the desktop is opaque
   out.swap(px);
   return true;
+  } catch (...) { return false; }
 }
 
 bool RegenerateWallpaper() {
+  try {  // same as LoadPicture: a pathological image must degrade to the solid colour, never terminate the process
   int w = std::max(64, G.screenW), h = std::max(64, G.screenH);
   std::wstring path = g_wallpaperFile.empty() ? WindowsWallpaperPath() : g_wallpaperFile;
   Fit fit = g_wallpaperFile.empty() ? WindowsFit() : Fit::Fill;
@@ -776,6 +786,7 @@ bool RegenerateWallpaper() {
   }
   if (G.rt) GfxBindTarget(G.rt);
   return true;
+  } catch (...) { return false; }
 }
 
 void GfxBindTarget(D2DRT* rt) {
@@ -832,7 +843,7 @@ static void Squircle(D2DRT* rt, RectF r, unsigned c1, unsigned c2) {
   Com<ID2D1LinearGradientBrush> g;
   NewGradient(rt, D2D1::Point2F(0, r.top), D2D1::Point2F(0, r.bottom), {{0.f, RGBAf(c1)}, {1.f, RGBAf(c2)}}, g);
   ID2D1Geometry* sq = SquircleGeomNew(r);
-  if (sq) { rt->FillGeometry(sq, g); sq->Release(); }
+  if (sq) { if (g) rt->FillGeometry(sq, g); sq->Release(); }
 }
 static void IconGloss(D2DRT* rt, RectF r) {
   float s = r.right - r.left;
@@ -844,12 +855,13 @@ static void IconGloss(D2DRT* rt, RectF r) {
   // Hairline outer edge keeps white icons (Calendar, Notes, Reminders) defined on light glass, as macOS 27 does.
   ID2D1Geometry* edge = SquircleGeomNew(r);
   if (edge) { rt->DrawGeometry(edge, Brush(rt, D2D1::ColorF(0, 0, 0, 0.10f)), std::max(0.75f, s / 96.f)); edge->Release(); }
-  if (sq) { rt->DrawGeometry(sq, g, std::max(1.f, s / 64.f)); sq->Release(); }
+  if (sq) { if (g) rt->DrawGeometry(sq, g, std::max(1.f, s / 64.f)); sq->Release(); }
 }
 static D2D1_POINT_2F P(float x, float y) { return D2D1::Point2F(x, y); }
 static void Poly(D2DRT* rt, std::initializer_list<D2D1_POINT_2F> pts, D2D1_COLOR_F c) {
-  Com<ID2D1PathGeometry> pg; G.d2d->CreatePathGeometry(&pg);
-  Com<ID2D1GeometrySink> sk; pg->Open(&sk);
+  Com<ID2D1PathGeometry> pg;
+  Com<ID2D1GeometrySink> sk;
+  if (FAILED(G.d2d->CreatePathGeometry(&pg)) || FAILED(pg->Open(&sk))) return;  // allocation failure: skip, never deref null
   auto it = pts.begin();
   sk->BeginFigure(*it, D2D1_FIGURE_BEGIN_FILLED);
   for (++it; it != pts.end(); ++it) sk->AddLine(*it);
@@ -864,14 +876,14 @@ void DrawFolder(D2DRT* rt, RectF r) {
   Com<ID2D1LinearGradientBrush> g;
   RectF front = RXYWH(x + s * 0.04f, y + s * 0.15f, s * 0.92f, h - s * 0.15f);
   NewGradient(rt, P(0, front.top), P(0, front.bottom), {{0.f, RGBAf(0x8CCBFF)}, {1.f, RGBAf(0x5AB0F5)}}, g);
-  rt->FillRoundedRectangle(D2D1::RoundedRect(front, s * 0.06f, s * 0.06f), g);
+  if (g) rt->FillRoundedRectangle(D2D1::RoundedRect(front, s * 0.06f, s * 0.06f), g);
   rt->DrawLine(P(front.left + s * 0.04f, front.top + 1), P(front.right - s * 0.04f, front.top + 1), Brush(rt, D2D1::ColorF(1, 1, 1, 0.6f)), 1.f);
 }
 
 static ID2D1StrokeStyle* RoundCaps() {
   static Com<ID2D1StrokeStyle> ss;
   if (!ss) G.d2d->CreateStrokeStyle(D2D1::StrokeStyleProperties(D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND,
-                                                               D2D1_LINE_JOIN_ROUND), nullptr, 0, &ss);
+                                                                 D2D1_LINE_JOIN_ROUND), nullptr, 0, &ss);
   return ss;
 }
 void DrawWifi(D2DRT* rt, float cx, float cy, float size, D2D1_COLOR_F c) {
@@ -879,8 +891,9 @@ void DrawWifi(D2DRT* rt, float cx, float cy, float size, D2D1_COLOR_F c) {
   float by = cy + size * 0.40f, lw = std::max(1.3f, size * 0.11f);
   rt->FillEllipse(D2D1::Ellipse(P(cx, by - lw * 0.6f), lw * 0.9f, lw * 0.9f), Brush(rt, c));
   for (float R : {size * 0.47f, size * 0.84f}) {
-    Com<ID2D1PathGeometry> pg; G.d2d->CreatePathGeometry(&pg);
-    Com<ID2D1GeometrySink> sk; pg->Open(&sk);
+    Com<ID2D1PathGeometry> pg;
+    Com<ID2D1GeometrySink> sk;
+    if (FAILED(G.d2d->CreatePathGeometry(&pg)) || FAILED(pg->Open(&sk))) return;
     sk->BeginFigure(P(cx - R * 0.7071f, by - R * 0.7071f), D2D1_FIGURE_BEGIN_HOLLOW);
     sk->AddArc(D2D1::ArcSegment(P(cx + R * 0.7071f, by - R * 0.7071f), D2D1::SizeF(R, R), 0, D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_ARC_SIZE_SMALL));
     sk->EndFigure(D2D1_FIGURE_END_OPEN); sk->Close();
@@ -902,8 +915,9 @@ void DrawEmblem(D2DRT* rt, RectF r, D2D1_COLOR_F c) {
   float sc = std::min((r.right - r.left) / BW, (r.bottom - r.top) / BH);
   float ox = (r.left + r.right) / 2 - BW * sc / 2, oy = (r.top + r.bottom) / 2 - BH * sc / 2;
   auto Q = [&](float x, float y) { return P(ox + x * sc, oy + y * sc); };
-  Com<ID2D1PathGeometry> pg; G.d2d->CreatePathGeometry(&pg);
-  Com<ID2D1GeometrySink> sk; pg->Open(&sk);
+  Com<ID2D1PathGeometry> pg;
+  Com<ID2D1GeometrySink> sk;
+  if (FAILED(G.d2d->CreatePathGeometry(&pg)) || FAILED(pg->Open(&sk))) return;
   auto C = [&](float x1, float y1, float x2, float y2, float x, float y) {
     sk->AddBezier(D2D1::BezierSegment(Q(x1, y1), Q(x2, y2), Q(x, y)));
   };
@@ -944,12 +958,14 @@ void DrawIcon(D2DRT* rt, Icon ic, RectF r) {
       auto ink = RGBAf(0x0B2B5C);
       FillRound(rt, RXYWH(cx - s * 0.2f, cy - s * 0.2f, s * 0.05f, s * 0.14f), s * 0.025f, ink);
       FillRound(rt, RXYWH(cx + s * 0.16f, cy - s * 0.2f, s * 0.05f, s * 0.14f), s * 0.025f, ink);
-      Com<ID2D1PathGeometry> pg; G.d2d->CreatePathGeometry(&pg);
-      Com<ID2D1GeometrySink> sk; pg->Open(&sk);
-      sk->BeginFigure(P(cx - s * 0.26f, cy + s * 0.14f), D2D1_FIGURE_BEGIN_HOLLOW);
-      sk->AddQuadraticBezier(D2D1::QuadraticBezierSegment(P(cx, cy + s * 0.32f), P(cx + s * 0.26f, cy + s * 0.14f)));
-      sk->EndFigure(D2D1_FIGURE_END_OPEN); sk->Close();
-      rt->DrawGeometry(pg, Brush(rt, ink), s * 0.04f);
+      Com<ID2D1PathGeometry> pg;
+      Com<ID2D1GeometrySink> sk;
+      if (SUCCEEDED(G.d2d->CreatePathGeometry(&pg)) && SUCCEEDED(pg->Open(&sk))) {
+        sk->BeginFigure(P(cx - s * 0.26f, cy + s * 0.14f), D2D1_FIGURE_BEGIN_HOLLOW);
+        sk->AddQuadraticBezier(D2D1::QuadraticBezierSegment(P(cx, cy + s * 0.32f), P(cx + s * 0.26f, cy + s * 0.14f)));
+        sk->EndFigure(D2D1_FIGURE_END_OPEN); sk->Close();
+        rt->DrawGeometry(pg, Brush(rt, ink), s * 0.04f);
+      }
       break;
     }
     case Icon::Apps: {
@@ -966,9 +982,9 @@ void DrawIcon(D2DRT* rt, Icon ic, RectF r) {
       float R = s * 0.38f;
       Com<ID2D1LinearGradientBrush> g;
       NewGradient(rt, P(0, cy - R), P(0, cy + R), {{0.f, RGBAf(0x2AC4FF)}, {1.f, RGBAf(0x1C5FE8)}}, g);
-      rt->FillEllipse(D2D1::Ellipse(P(cx, cy), R, R), g);
+      if (g) rt->FillEllipse(D2D1::Ellipse(P(cx, cy), R, R), g);
       for (int i = 0; i < 24; i++) {
-        float a = i * 6.2832f / 24, r1 = R * (i % 2 ? 0.86f : 0.8f);
+        float a = i * 6.2832f / 24, r1 = R * (i % 2 ? 0.86 : 0.8);
         rt->DrawLine(P(cx + std::cos(a) * r1, cy + std::sin(a) * r1), P(cx + std::cos(a) * R * 0.93f, cy + std::sin(a) * R * 0.93f), Brush(rt, D2D1::ColorF(1, 1, 1, 0.8f)), std::max(0.6f, s / 80));
       }
       float n = R * 0.72f, w = R * 0.14f;
@@ -1019,7 +1035,7 @@ void DrawIcon(D2DRT* rt, Icon ic, RectF r) {
       PushClipSquircle(rt, r);
       Com<ID2D1LinearGradientBrush> g;
       NewGradient(rt, P(0, r.top), P(0, r.top + s * 0.26f), {{0.f, RGBAf(0xFFE066)}, {1.f, RGBAf(0xFFCC00)}}, g);
-      rt->FillRectangle(RXYWH(r.left, r.top, s, s * 0.26f), g);
+      if (g) rt->FillRectangle(RXYWH(r.left, r.top, s, s * 0.26f), g);
       PopClipRound(rt);
       for (int i = 0; i < 4; i++) rt->DrawLine(P(r.left + s * 0.14f, r.top + s * (0.42f + i * 0.13f)), P(r.right - s * 0.14f, r.top + s * (0.42f + i * 0.13f)), Brush(rt, RGBAf(0xC7C7CC)), std::max(1.f, s / 60));
       break;

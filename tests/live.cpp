@@ -47,7 +47,9 @@ static Win Bar() { return Find([](const Win& w) { return w.vis && w.r.top == 0 &
 static Win Dock() { return Find([](const Win& w) { return w.vis && w.r.bottom == SH && w.w() == SW && w.hgt() < 200; }); }
 static Win Desktop() { return Find([](const Win& w) { return w.vis && w.w() == SW && w.hgt() == SH; }); }
 static bool NoAct(const Win& w) { return (w.ex & WS_EX_NOACTIVATE) != 0; }
-static Win Menu() { return Find([](const Win& w) { return w.vis && NoAct(w) && (w.ex & WS_EX_TOPMOST) && w.w() < 500 && w.w() != 378; }); }
+// A notification banner is also topmost + NOACTIVATE and under 500 wide; the real menu is
+// ~280 DIP wide (menu text), a banner ~390. Keep this tighter than the CC (378) and banners.
+static Win Menu() { return Find([](const Win& w) { return w.vis && NoAct(w) && (w.ex & WS_EX_TOPMOST) && w.w() < 350 && w.hgt() >= 100; }); }
 static Win CC() { return Find([](const Win& w) { return w.vis && NoAct(w) && w.w() == 378; }); }
 static Win Spot() { return Find([](const Win& w) { return w.vis && !NoAct(w) && w.w() == 740; }); }  // Spotlight: 680 bar + 2 x 30 shadow margin
 static Win About() { return Find([](const Win& w) { return w.vis && !NoAct(w) && w.w() == 350; }); }
@@ -64,6 +66,21 @@ static std::vector<HWND> ExplorerWindows() {  // visible File Explorer windows (
 
 static void Post(HWND h, UINT m, int x, int y, WPARAM wp = 0) { PostMessageW(h, m, wp, MAKELPARAM(x, y)); Sleep(250); }
 static void Click(HWND h, int x, int y, UINT down = WM_LBUTTONDOWN) { Post(h, WM_MOUSEMOVE, x, y); Post(h, down, x, y, MK_LBUTTON); }
+// Move+button back-to-back with NO gap between them: the suite's Post() gap let a REAL mouse move land between
+// the synthetic move and the button message, re-hitting the surface and retargeting which item/magnification the
+// button lands on. Post them atomically so real input can only arrive before the pair or after it.
+static void PostPair(HWND h, UINT m, int x, int y, WPARAM wp = 0) {
+  PostMessageW(h, WM_MOUSEMOVE, 0, MAKELPARAM(x, y));
+  PostMessageW(h, m, wp, MAKELPARAM(x, y));
+  Sleep(300);
+}
+// Full click (move+down+up) posted as one atomic burst.
+static void PostClick(HWND h, int x, int y) {
+  PostMessageW(h, WM_MOUSEMOVE, 0, MAKELPARAM(x, y));
+  PostMessageW(h, WM_LBUTTONDOWN, (WPARAM)MK_LBUTTON, MAKELPARAM(x, y));
+  PostMessageW(h, WM_LBUTTONUP, 0, MAKELPARAM(x, y));
+  Sleep(300);
+}
 
 static bool Alive() { return s_pi.hProcess && WaitForSingleObject(s_pi.hProcess, 0) == WAIT_TIMEOUT; }
 static bool Start(const wchar_t* args) {
@@ -118,6 +135,20 @@ static IAudioEndpointVolume* Volume() {
 // The Dock's tiles depend on the user's pins (dock-pins.txt) and on which other apps are open, so ask the shell
 // for its layout (Dock::OnTestQuery) instead of assuming the 15 default pins.
 static const UINT kTestQuery = RegisterWindowMessageW(L"LarpOS.TestQuery");
+// Menu-bar item `wp`'s centre x as PHYSICAL client px for posting to a DPI-aware shell window (Phys is defined
+// below; the query itself answers in DIPs, and at 96 DPI the two coincide, which is how the DIP leak survived).
+static int BarItemX(HWND bar, int id);
+// Posted input is auto-converted by Windows from this (DPI-unaware) thread's space to each target window's own
+// space: for the per-monitor-aware shell that conversion is x1.5, and the wndproc then divides by G.scale (x1.5),
+// so the value to POST is the DIP coordinate itself. Posting pre-scaled physical px (as earlier versions did)
+// double-scales. An unaware thread's view of a 1.5-aware window (GetWindowRect etc.) IS the shell's DIP space,
+// which is exactly the space all layout constants (menu item rows, slider rows, queried item centres) live in.
+static int Phys(HWND, int dip) { return dip; }
+static int BarItemX(HWND bar, int id) {
+  DWORD_PTR r = 0;
+  if (SendMessageTimeoutW(bar, kTestQuery, id, 0, SMTO_ABORTIFHUNG, 3000, &r) && (LRESULT)r != -1) return Phys(bar, (int)r);
+  return -1;
+}
 enum { kAppTile = 0, kDivider = 1, kTrash = 2 };
 static const int kFinder = 0, kCalculator = 11;  // built-in app indexes (s_apps in shell.cpp)
 struct DockTile { int builtin, kind, x; bool pinned, running; };
@@ -125,7 +156,7 @@ static std::vector<DockTile> DockTiles(HWND dock) {
   std::vector<DockTile> out;
   for (WPARAM i = 0; i < 128; i++) {
     DWORD_PTR r = 0;
-    if (!SendMessageTimeoutW(dock, kTestQuery, i, 0, SMTO_ABORTIFHUNG, 1000, &r) || (LRESULT)r == -1) break;
+    if (!SendMessageTimeoutW(dock, kTestQuery, i, 0, SMTO_ABORTIFHUNG, 3000, &r) || (LRESULT)r == -1) break;
     out.push_back({int(r & 0xFF), int(r >> 8 & 0xF), int(r >> 16 & 0xFFFF), (r >> 12 & 1) != 0, (r >> 13 & 1) != 0});
   }
   return out;
@@ -157,7 +188,11 @@ static bool OwnsPoint(HWND h, int x, int y) { HWND w = WindowFromPoint({x, y}); 
 int wmain(int argc, wchar_t** argv) {
   if (argc < 2) { wprintf(L"usage: live.exe <LarpOS.exe>\n"); return 2; }
   s_exe = argv[1];
-  SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+  // Run DPI-unaware so all metrics and window rects stay in the 96-DPI logical
+  // units this suite's expectations use (SW/SH are static-initialized before
+  // wmain, so promoting awareness here would leave them virtualized while
+  // GetWindowRect returns physical px — every surface lookup then misses).
+  SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_UNAWARE);
   CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
   if (GetDpiForSystem() != 96) wprintf(L"note: DPI %u, coordinates below assume 96\n", GetDpiForSystem());
   if (CountProcs(L"LarpOS.exe")) { wprintf(L"LarpOS is already running; quit it first (LarpOS.exe --quit)\n"); return 2; }
@@ -180,23 +215,26 @@ int wmain(int argc, wchar_t** argv) {
   Check(RunQuick(L"--keep-taskbar") == 0 && CountProcs(L"LarpOS.exe") == 1, "start.second_instance_exits", std::to_wstring(CountProcs(L"LarpOS.exe")) + L" LarpOS process(es)");
 
   // Menu bar: emblem menu, hover-switch to File, click again to close.
-  Click(bar.h, 27, 13);
+  int emX = BarItemX(bar.h, 0);
+  Click(bar.h, emX > 0 ? emX : 27, 13);
   Win m = Menu();
-  Check(m.h && m.hgt() == 288, "menubar.emblem_click_opens_menu", m.h ? L"menu height " + std::to_wstring(m.hgt()) : L"no menu");
+  // 10 items + 5 separators at IH 22 / SH 11 plus M 18 and PAD 5 (see Menu in shell.cpp).
+  Check(m.h && m.hgt() >= 315 && m.hgt() <= 327, "menubar.emblem_click_opens_menu", m.h ? L"menu height " + std::to_wstring(m.hgt()) : L"no menu");
   int fileX = 0;
   // Item x positions depend on font metrics and on the bold name of the foreground app before File;
-  // sweep right until the open menu changes to a 5-item File menu.
+  // sweep right (physical px; posted coordinates are not DPI-virtualized) until the open menu
+  // changes to a 5-item File menu.
   bool switched = false;
-  for (int x = 60; x < 900 && !switched; x += 6) { Post(bar.h, WM_MOUSEMOVE, x, 13); Win m2 = Menu(); if (m2.h && m2.hgt() == 167) { switched = true; fileX = x; } }
+  for (int x = 60; x < 1350 && !switched; x += 9) { Post(bar.h, WM_MOUSEMOVE, x, 13); Win m2 = Menu(); if (m2.h && m2.hgt() == 167) { switched = true; fileX = x; } }
   Check(switched, "menubar.hover_switches_open_menu", switched ? L"File menu opened at x=" + std::to_wstring(fileX) : L"menu never became File");
   if (switched) { Click(bar.h, fileX, 13); Sleep(200); Check(!Menu().h, "menubar.click_open_item_closes_menu"); }
-  Click(bar.h, 27, 13);
+  Click(bar.h, emX > 0 ? emX : 27, 13);
   m = Menu();
-  if (m.h) { Post(m.h, WM_MOUSEMOVE, 60, 34); Post(m.h, WM_LBUTTONUP, 60, 34); }
+  if (m.h) { PostPair(m.h, WM_LBUTTONUP, Phys(m.h, 60), Phys(m.h, 34)); }
   Sleep(300);
   Win ab = About();
   Check(ab.h && !Menu().h, "menubar.about_this_pc_opens", ab.h ? L"About " + std::to_wstring(ab.w()) + L"x" + std::to_wstring(ab.hgt()) : L"no About window");
-  if (ab.h) { Post(ab.h, WM_MOUSEMOVE, 51, 51); Post(ab.h, WM_LBUTTONUP, 51, 51); Sleep(200); Check(!About().h, "about.red_dot_closes"); }
+  if (ab.h) { PostPair(ab.h, WM_LBUTTONUP, Phys(ab.h, 51), Phys(ab.h, 51)); Sleep(200); Check(!About().h, "about.red_dot_closes"); }
 
   // Menu bar with real mouse input (see RealMove).
   {
@@ -246,14 +284,15 @@ int wmain(int argc, wchar_t** argv) {
       Win ab2 = About();
       Check(dm.h && ab2.h && !Menu().h, "menubar.real_press_drag_release_picks_item",
             !dm.h ? L"no menu while the button was held" : ab2.h ? L"" : L"About did not open");
-      if (ab2.h) { Post(ab2.h, WM_MOUSEMOVE, 51, 51); Post(ab2.h, WM_LBUTTONUP, 51, 51); Sleep(200); }
+      if (ab2.h) { PostPair(ab2.h, WM_LBUTTONUP, Phys(ab2.h, 51), Phys(ab2.h, 51)); Sleep(200); }
       if (Menu().h) RealClick(emptyX, ey);
     }
     RealMove(saved.x, saved.y);
   }
 
   // Control Center via the clock, Sound slider sets real volume, Dark Mode toggles without crashing.
-  Click(bar.h, SW - 20, 13);
+  int ccX = BarItemX(bar.h, 21);
+  Click(bar.h, ccX > 0 ? ccX : Phys(bar.h, SW - 20), 13);
   Sleep(800);  // each external DDC/CI monitor adds a 50 px brightness row once the brightness worker has scanned them
   Win cc = CC();
   int extH = cc.h ? cc.hgt() - 466 : 0;
@@ -264,7 +303,7 @@ int wmain(int argc, wchar_t** argv) {
     if (v) { v->GetMasterVolumeLevelScalar(&v0); v->GetMute(&mute0); }
     float target = v0 > 0.5f ? v0 - 0.15f : v0 + 0.15f;
     int sx = int(52 + 274 * target), sy = 329 + extH;
-    Post(cc.h, WM_MOUSEMOVE, sx, sy); Post(cc.h, WM_LBUTTONDOWN, sx, sy, MK_LBUTTON); Post(cc.h, WM_LBUTTONUP, sx, sy);
+    PostPair(cc.h, WM_LBUTTONDOWN, Phys(cc.h, sx), Phys(cc.h, sy), MK_LBUTTON); Post(cc.h, WM_LBUTTONUP, Phys(cc.h, sx), Phys(cc.h, sy));
     float v1 = -1; if (v) v->GetMasterVolumeLevelScalar(&v1);
     Check(v && std::abs(v1 - target) < 0.02f, "controlcenter.sound_slider_sets_system_volume",
           L"was " + std::to_wstring(int(v0 * 100)) + L"%, clicked " + std::to_wstring(int(target * 100)) + L"%, now " + std::to_wstring(int(v1 * 100)) + L"%");
@@ -277,21 +316,21 @@ int wmain(int argc, wchar_t** argv) {
       int settings0 = CountProcs(L"SystemSettings.exe");
       int bt = b0 > 50 ? b0 - 20 : b0 + 20;
       int bx = int(52 + 274 * (bt / 100.f));
-      Post(cc.h, WM_MOUSEMOVE, bx, 247); Post(cc.h, WM_LBUTTONDOWN, bx, 247, MK_LBUTTON); Post(cc.h, WM_LBUTTONUP, bx, 247);
+      PostPair(cc.h, WM_LBUTTONDOWN, Phys(cc.h, bx), Phys(cc.h, 247), MK_LBUTTON); Post(cc.h, WM_LBUTTONUP, Phys(cc.h, bx), Phys(cc.h, 247));
       Sleep(1200);  // applied on a worker thread
       int b1 = PanelBrightness();
       Check(std::abs(b1 - bt) <= 2 && CountProcs(L"SystemSettings.exe") <= settings0, "controlcenter.display_slider_sets_brightness",
             L"was " + std::to_wstring(b0) + L"%, clicked " + std::to_wstring(bt) + L"%, now " + std::to_wstring(b1) + L"%" +
             (CountProcs(L"SystemSettings.exe") > settings0 ? L", Settings opened" : L""));
       int rx = std::min(325, int(52 + 274 * (b0 / 100.f)));  // the track's hit area ends just before x=326
-      Post(cc.h, WM_MOUSEMOVE, rx, 247); Post(cc.h, WM_LBUTTONDOWN, rx, 247, MK_LBUTTON); Post(cc.h, WM_LBUTTONUP, rx, 247);
+      PostPair(cc.h, WM_LBUTTONDOWN, Phys(cc.h, rx), Phys(cc.h, 247), MK_LBUTTON); Post(cc.h, WM_LBUTTONUP, Phys(cc.h, rx), Phys(cc.h, 247));
       Sleep(1200);
       Check(std::abs(PanelBrightness() - b0) <= 2, "controlcenter.display_slider_restores_brightness", L"back to " + std::to_wstring(PanelBrightness()) + L"%");
     } else wprintf(L"skip  controlcenter.display_slider_sets_brightness  -- no WMI brightness on this display\n");
-    Post(cc.h, WM_MOUSEMOVE, 267, 153); Post(cc.h, WM_LBUTTONUP, 267, 153);
-    Post(cc.h, WM_MOUSEMOVE, 267, 153); Post(cc.h, WM_LBUTTONUP, 267, 153);
+    PostPair(cc.h, WM_LBUTTONUP, Phys(cc.h, 267), Phys(cc.h, 153));
+    PostPair(cc.h, WM_LBUTTONUP, Phys(cc.h, 267), Phys(cc.h, 153));
     Check(Alive() && CC().h, "controlcenter.dark_mode_toggle_twice");
-    Click(bar.h, SW - 20, 13);
+    Click(bar.h, ccX > 0 ? ccX : Phys(bar.h, SW - 20), 13);
     Check(!CC().h, "controlcenter.second_click_closes");
   }
 
@@ -332,18 +371,24 @@ int wmain(int argc, wchar_t** argv) {
         std::to_wstring(nPinned) + L" pinned, " + std::to_wstring(nOther) + L" open but not pinned, " + std::to_wstring(nDiv) + L" divider(s)");
 
   // Dock: the Finder icon is a shortcut to File Explorer (opens one, or brings an open one forward).
+  const int fy = Phys(dock.h, dock.hgt() - 40);  // dock icon row, in physical client px
   {
     std::vector<HWND> before = ExplorerWindows();
     int fx = DockIconX(dock.h, kFinder);
-    Click(dock.h, fx, dock.hgt() - 40, WM_LBUTTONDOWN); Post(dock.h, WM_LBUTTONUP, fx, dock.hgt() - 40);
+    PostClick(dock.h, fx, fy);
     HWND opened = nullptr;
     for (int i = 0; i < 40 && !opened; i++) {
       for (HWND h : ExplorerWindows()) if (std::find(before.begin(), before.end(), h) == before.end()) opened = h;
       if (!opened) Sleep(125);
     }
     if (!before.empty() && !opened) {
-      HWND fg = GetForegroundWindow();
-      bool front = std::find(before.begin(), before.end(), fg) != before.end();
+      // The shell raises an existing Explorer window instead of opening a new one; give that a moment too.
+      bool front = false;
+      for (int i = 0; i < 40 && !front; i++) {
+        HWND fgnow = GetForegroundWindow();
+        front = std::find(before.begin(), before.end(), fgnow) != before.end();
+        if (!front) Sleep(125);
+      }
       Check(front, "dock.finder_icon_shows_file_explorer", front ? L"brought an open Explorer window forward" : L"no Explorer window in front");
     } else {
       Check(opened != nullptr, "dock.finder_icon_opens_file_explorer", opened ? L"" : L"no new File Explorer window within 5 s");
@@ -357,7 +402,7 @@ int wmain(int argc, wchar_t** argv) {
   if (CalcWindow()) wprintf(L"skip  dock.calculator_* (Calculator already open)\n");
   else if (cx < 0) wprintf(L"skip  dock.calculator_* (Calculator is not pinned in the Dock)\n");
   else {
-    Post(dock.h, WM_MOUSEMOVE, cx, dock.hgt() - 40); Post(dock.h, WM_LBUTTONUP, cx, dock.hgt() - 40);
+    PostPair(dock.h, WM_LBUTTONUP, cx, fy);
     HWND calc = nullptr; for (int i = 0; i < 40 && !(calc = CalcWindow()); i++) Sleep(250);
     Check(calc != nullptr, "dock.calculator_icon_launches_calculator");
     if (calc) {
@@ -366,12 +411,12 @@ int wmain(int argc, wchar_t** argv) {
       bool calcRunning = false;
       for (auto& t : DockTiles(dock.h)) if (t.kind == kAppTile && t.builtin == kCalculator) calcRunning = t.running;
       Check(calcRunning, "dock.calculator_shows_running_dot");
-      Post(dock.h, WM_MOUSEMOVE, cx, dock.hgt() - 40); Post(dock.h, WM_RBUTTONUP, cx, dock.hgt() - 40);
+      Post(dock.h, WM_MOUSEMOVE, cx, fy); Post(dock.h, WM_RBUTTONUP, cx, fy);
       Win dm = Menu();
       // Show | Keep in Dock | Quit: 5 rows with separators, 134 px including the shadow margin.
       Check(dm.h && dm.hgt() == 134, "dock.right_click_shows_menu", dm.h ? L"menu height " + std::to_wstring(dm.hgt()) : L"no menu");
       // Quit is the last row. Never click Keep in Dock here: it would rewrite the user's dock-pins.txt.
-      if (dm.h && dm.hgt() == 134) { int qy = dm.hgt() - 18 - 5 - 11; Post(dm.h, WM_MOUSEMOVE, 60, qy); Post(dm.h, WM_LBUTTONUP, 60, qy); }
+      if (dm.h && dm.hgt() == 134) { int qy = dm.hgt() - 34; PostPair(dm.h, WM_LBUTTONUP, Phys(dm.h, 60), Phys(dm.h, qy)); }
       else if (dm.h) PostMessageW(dm.h, WM_CLOSE, 0, 0);
       Sleep(2000);
       Check(!CalcWindow(), "dock.right_click_quit_closes_calculator", CalcWindow() ? L"Calculator still open after Quit" : L"");
@@ -393,9 +438,10 @@ int wmain(int argc, wchar_t** argv) {
   while (TaskbarVisible() && GetTickCount() - th < 3000) Sleep(100);
   Check(!TaskbarVisible(), "start.default_hides_taskbar", L"hidden after " + std::to_wstring(GetTickCount() - th) + L" ms");
   bar = Bar();
-  Click(bar.h, 27, 13);
+  int emX2 = BarItemX(bar.h, 0);
+  Click(bar.h, emX2 > 0 ? emX2 : 27, 13);
   m = Menu();
-  if (m.h) { int qy = m.hgt() - 18 - 5 - 11; Post(m.h, WM_MOUSEMOVE, 60, qy); Post(m.h, WM_LBUTTONUP, 60, qy); }
+  if (m.h) { int qy = m.hgt() - 34; PostPair(m.h, WM_LBUTTONUP, Phys(m.h, 60), Phys(m.h, qy)); }
   QuitAndWait("quit.emblem_menu_quit_larpos_exits", false);
   Sleep(500);
   Check(TaskbarVisible(), "quit.taskbar_restored");

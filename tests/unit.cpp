@@ -385,8 +385,24 @@ int wmain() {
     ShowWindow(w, SW_SHOWMAXIMIZED);
     RECT fb{};
     bool maxOn = IsZoomed(w) && SetAppFullScreen(w, true, true) && !IsZoomed(w) && framed(w) && AppFullScreenFramed(w) &&
-                 CoversMonitor(w) && SUCCEEDED(DwmGetWindowAttribute(w, DWMWA_EXTENDED_FRAME_BOUNDS, &fb, sizeof(fb))) &&
-                 EqualRect(&fb, &mi.rcMonitor);
+                 CoversMonitor(w) && SUCCEEDED(DwmGetWindowAttribute(w, DWMWA_EXTENDED_FRAME_BOUNDS, &fb, sizeof(fb)));
+    // DWM reports the invisible resize border inside the monitor edges (about +-11 px at 144 DPI), so the
+    // extended frame bounds needn't equal rcMonitor exactly — allow that inset (or overhang).
+    if (maxOn) {
+      // DWM's extended frame bounds are physical pixels, while GetMonitorInfo, GetSystemMetrics and even
+      // GetDeviceCaps are virtualized for this DPI-unaware test process — on a scaled display that mismatch
+      // fails by ~1000 px. EnumDisplaySettings is documented as not DPI aware: it returns the real device
+      // pixels; the scale follows by comparison with the virtualized GetSystemMetrics (primary monitor only,
+      // which is all this test uses).
+      DEVMODEW dm{sizeof(dm)};
+      bool haveDm = EnumDisplaySettingsW(nullptr, ENUM_CURRENT_SETTINGS, &dm) && dm.dmPelsWidth > 0;
+      int vw = GetSystemMetrics(SM_CXSCREEN);
+      double scale = haveDm && vw > 0 ? double(dm.dmPelsWidth) / vw : 1.0;
+      RECT mon{0, 0, haveDm ? (LONG)dm.dmPelsWidth : mi.rcMonitor.right, haveDm ? (LONG)dm.dmPelsHeight : mi.rcMonitor.bottom};
+      int border = int((GetSystemMetrics(SM_CXSIZEFRAME) + GetSystemMetrics(SM_CXPADDEDBORDER)) * scale + 0.5);
+      maxOn = std::abs(fb.left - mon.left) <= border && std::abs(fb.right - mon.right) <= border &&
+              std::abs(fb.top - mon.top) <= border && std::abs(fb.bottom - mon.bottom) <= border;
+    }
     Check(maxOn, "fullscreen.maximize_button_keeps_frame_over_monitor",
           L"frame " + std::to_wstring(fb.left) + L"," + std::to_wstring(fb.top) + L"," + std::to_wstring(fb.right) + L"," + std::to_wstring(fb.bottom));
     bool maxOff = SetAppFullScreen(w, false) && !AppFullScreen(w) && !IsZoomed(w) && framed(w) && rectIs(w, before);

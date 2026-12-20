@@ -84,8 +84,10 @@ struct Job { HWND src; RECT frame, icon; bool restore; float seconds; LONGLONG q
 HWINEVENTHOOK s_hook = nullptr;
 std::atomic<bool> s_on{false}, s_stop{false};
 std::atomic<int> s_running{0};
-std::mutex s_mx;
-std::set<HWND> s_busy;  // windows with an animation playing
+// Leaked on purpose: detached animation/shader threads (Launch, GenieStart) can still be running when CRT static
+// destruction starts at process exit; a destroyed mutex/set under a live thread is an AV on quit.
+auto& s_mx = *new std::mutex;
+auto& s_busy = *new std::set<HWND>;  // windows with an animation playing
 const int kStrips = 20;     // see GenieStrips
 const int kMaxAtOnce = 2;   // DWM's budget (Win+M minimizes everything): the rest just vanish
 
@@ -203,7 +205,7 @@ struct Gpu {
   winrt::Windows::Graphics::DirectX::Direct3D11::IDirect3DDevice wdev{nullptr};
   UINT msaa = 1;
 };
-std::mutex s_gpuMx;
+auto& s_gpuMx = *new std::mutex;  // leaked: see s_mx above
 std::shared_ptr<Gpu> s_gpu;
 bool s_gpuFailed = false;
 

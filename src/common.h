@@ -129,7 +129,13 @@ struct Surface {
   virtual void OnTimer(UINT_PTR id) {}
   virtual void OnActivate(bool active) {}
   // Read-only layout query used by tests\live.cpp (registered message "LarpOS.TestQuery"); -1 = not supported.
-  virtual LRESULT OnTestQuery(WPARAM wp, LPARAM lp) { return -1; }
+  // wp = 99: G.scale * 100 from the shell itself — the only DPI source immune to cross-monitor virtualization
+  // (an unaware test process sees windows at each window's own scale but GetSystemMetrics at the logon system
+  // DPI; on mixed-DPI setups the two differ, and only the shell's own scale converts DIPs correctly).
+  virtual LRESULT OnTestQuery(WPARAM wp, LPARAM lp) {
+    if (wp == 99) return (LRESULT)(int)std::lround(G.scale * 100);
+    return -1;
+  }
   void Create(DWORD exStyle, bool activatable);
   void Show(bool show);
   void Move(float nx, float ny, float nw, float nh);
