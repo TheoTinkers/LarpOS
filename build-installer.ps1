@@ -6,7 +6,7 @@
 param([switch]$RegenIcon)
 $ErrorActionPreference = 'Stop'
 $root = $PSScriptRoot
-$ver = '1.0.0'
+$ver = '1.0.1'
 
 $exe = "$root\obj\release\LarpOS.exe"   # separate from bin\ so a running copy doesn't block the build
 & "$root\build.ps1" -Out $exe   # also puts the portable toolchain on PATH/INCLUDE/LIB for this session
