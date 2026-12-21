@@ -16,7 +16,7 @@
 #include <string>
 #include <vector>
 
-#define LARPOS_VERSION L"1.0.0"
+#define LARPOS_VERSION L"1.1.0"
 static const wchar_t* kUninstallKey = L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\LarpOS";
 static const wchar_t* kTitle = L"LarpOS";
 
