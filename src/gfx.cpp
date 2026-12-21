@@ -556,7 +556,7 @@ void Glass(D2DRT* rt, RectF r, float rad, D2D1_POINT_2F o, GlassOpts opt) {
   bool system = !g_legacyGlass && s && s->sysBackdrop && BackdropAvailable();
   // Over other apps the backdrop window bends captured screen pixels on the GPU once this surface is excluded from
   // the capture; until then (or without capture) it is the flat DWM blur.
-  bool captured = system && CaptureUsable(s->hwnd);
+  bool captured = system && CaptureUsable(s);
   Behind behind;
   bool inWindow = false;
   bool dwmLive = s ? s->sysBackdrop && !captured : g_snapSysGlass && !CaptureGlassExpected();

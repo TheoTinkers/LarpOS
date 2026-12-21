@@ -79,7 +79,11 @@ void GenieStrips(RectF win, RectF icon, float p, int n, float* v) {
 }
 
 namespace {
-struct Job { HWND src; RECT frame, icon; bool restore; float seconds; LONGLONG queued = 0; };
+// cap/th/size: the minimize stand-in made by ShowStandIn on the hook's thread (null when there is none).
+struct Job {
+  HWND src; RECT frame, icon; bool restore; float seconds; LONGLONG queued = 0;
+  HWND cap = nullptr; HTHUMBNAIL th = nullptr; SIZE size{};
+};
 
 HWINEVENTHOOK s_hook = nullptr;
 std::atomic<bool> s_on{false}, s_stop{false};
@@ -180,6 +184,38 @@ void ShowBelowDock(HWND h, const RECT* at) {
 }
 
 void Pump() { MSG m; while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) DispatchMessageW(&m); }
+
+// Windows hides a window the moment it minimizes (its own animation is off, see main.cpp), so unless the window's
+// picture is back on screen in the same composed frame, the window blinks out and back before genie starts. Made on
+// the genie thread, after its GPU setup, the picture came 28-74 ms late (2-4 frames). So it's put up here, on the
+// hook's thread, before anything slow. The window belongs to this thread: DropStandIn takes the thumbnail off at once
+// (from any thread) and posts WM_CLOSE so this thread destroys it.
+void ShowStandIn(Job& j) {
+  j.cap = NewHost();
+  if (!j.cap) return;
+  if (FAILED(DwmRegisterThumbnail(j.cap, j.src, &j.th)) || FAILED(DwmQueryThumbnailSourceSize(j.th, &j.size)) ||
+      j.size.cx < 32 || j.size.cy < 32 || j.size.cx > 16384 || j.size.cy > 16384) {
+    if (j.th) DwmUnregisterThumbnail(j.th);
+    DestroyWindow(j.cap);
+    j.cap = nullptr; j.th = nullptr; j.size = {};
+    return;
+  }
+  FrameOf(j.src, &j.frame, j.th);
+  DWM_THUMBNAIL_PROPERTIES tp{};
+  tp.dwFlags = DWM_TNP_RECTDESTINATION | DWM_TNP_VISIBLE | DWM_TNP_OPACITY | DWM_TNP_SOURCECLIENTAREAONLY;
+  tp.rcDestination = {0, 0, j.size.cx, j.size.cy};
+  tp.fVisible = TRUE;
+  tp.opacity = 255;
+  tp.fSourceClientAreaOnly = FALSE;
+  DwmUpdateThumbnailProperties(j.th, &tp);
+  RECT at{j.frame.left, j.frame.top, j.frame.left + j.size.cx, j.frame.top + j.size.cy};
+  ShowBelowDock(j.cap, &at);
+}
+
+void DropStandIn(Job& j) {
+  if (j.th) { DwmUnregisterThumbnail(j.th); j.th = nullptr; }
+  if (j.cap) { PostMessageW(j.cap, WM_CLOSE, 0, 0); j.cap = nullptr; }
+}
 
 // ---- GPU path ----
 using winrt::com_ptr;
@@ -401,31 +437,41 @@ bool PlayMesh(Job& j) {
   auto gp = GetGpu();
   if (!gp) return false;
   Gpu& g = *gp;
-  HWND cap = NewHost();
-  HTHUMBNAIL th = nullptr;
-  SIZE src{};
+  // Going down, the capture window is the stand-in ShowStandIn already put up where the window was. If it failed
+  // (or coming back up) a capture window is made here; coming back up it stays hidden (still capturable when cloaked),
+  // as the window isn't on screen yet. A failed run leaves the stand-in for PlayStrips.
+  const bool ownCap = !j.cap;
+  HWND cap = j.cap;
+  HTHUMBNAIL th = j.th;
+  SIZE src = j.size;
   auto cleanupCap = [&] {
-    if (th) { DwmUnregisterThumbnail(th); th = nullptr; }
-    if (cap) { DestroyWindow(cap); cap = nullptr; }
+    if (ownCap) {
+      if (th) DwmUnregisterThumbnail(th);
+      if (cap) DestroyWindow(cap);
+    } else {
+      DropStandIn(j);
+    }
+    th = nullptr; cap = nullptr;
   };
-  if (!cap || FAILED(DwmRegisterThumbnail(cap, j.src, &th)) || FAILED(DwmQueryThumbnailSourceSize(th, &src)) ||
-      src.cx < 32 || src.cy < 32 || src.cx > 16384 || src.cy > 16384) {
-    cleanupCap();
-    return false;
+  if (ownCap) {
+    cap = NewHost();
+    if (!cap || FAILED(DwmRegisterThumbnail(cap, j.src, &th)) || FAILED(DwmQueryThumbnailSourceSize(th, &src)) ||
+        src.cx < 32 || src.cy < 32 || src.cx > 16384 || src.cy > 16384) {
+      cleanupCap();
+      return false;
+    }
+    FrameOf(j.src, &j.frame, th);
+    DWM_THUMBNAIL_PROPERTIES tp{};
+    tp.dwFlags = DWM_TNP_RECTDESTINATION | DWM_TNP_VISIBLE | DWM_TNP_OPACITY | DWM_TNP_SOURCECLIENTAREAONLY;
+    tp.rcDestination = {0, 0, src.cx, src.cy};
+    tp.fVisible = TRUE;
+    tp.opacity = 255;
+    tp.fSourceClientAreaOnly = FALSE;
+    DwmUpdateThumbnailProperties(th, &tp);
+    RECT capAt{j.frame.left, j.frame.top, j.frame.left + src.cx, j.frame.top + src.cy};
+    if (j.restore) { BOOL ck = TRUE; DwmSetWindowAttribute(cap, DWMWA_CLOAK, &ck, sizeof ck); }
+    ShowBelowDock(cap, &capAt);
   }
-  FrameOf(j.src, &j.frame, th);
-  DWM_THUMBNAIL_PROPERTIES tp{};
-  tp.dwFlags = DWM_TNP_RECTDESTINATION | DWM_TNP_VISIBLE | DWM_TNP_OPACITY | DWM_TNP_SOURCECLIENTAREAONLY;
-  tp.rcDestination = {0, 0, src.cx, src.cy};
-  tp.fVisible = TRUE;
-  tp.opacity = 255;
-  tp.fSourceClientAreaOnly = FALSE;
-  DwmUpdateThumbnailProperties(th, &tp);
-  RECT capAt{j.frame.left, j.frame.top, j.frame.left + src.cx, j.frame.top + src.cy};
-  // Going down, the picture stands in for the window where it was while the capture runs, so it doesn't blink out;
-  // coming back up the window isn't on screen yet, so the capture window stays hidden (still capturable when cloaked).
-  if (j.restore) { BOOL ck = TRUE; DwmSetWindowAttribute(cap, DWMWA_CLOAK, &ck, sizeof ck); }
-  ShowBelowDock(cap, &capAt);
 
   RECT bb;
   UnionRect(&bb, &j.frame, &j.icon);
@@ -498,7 +544,7 @@ bool PlayMesh(Job& j) {
     closeCapture();
     if (host) DestroyWindow(host);
     if (wait) CloseHandle(wait);
-    cleanupCap();
+    if (ownCap) cleanupCap();
     releaseGpu();
     return false;
   }
@@ -638,7 +684,7 @@ bool PlayMesh(Job& j) {
   return true;
 }
 
-void PlayStrips(Job j) {
+void PlayStrips(Job& j) {
   // Placed and shown on the first frame, once the exact frame is known.
   HWND host = CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TRANSPARENT,
                               kHostClass, L"", WS_POPUP | WS_DISABLED, 0, 0, 1, 1, nullptr, nullptr, g_inst, nullptr);
@@ -700,6 +746,8 @@ void PlayStrips(Job j) {
       HWND dock = DockWindow();
       SetWindowPos(host, dock ? dock : HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
       shown = true;
+    } else if (j.cap) {
+      DropStandIn(j);  // the strips have been on screen above it for a frame
     }
     if (FAILED(DwmFlush())) Sleep(8);  // paced by DWM's composition
     MSG msg;
@@ -732,6 +780,7 @@ void Play(Job j) {
     }
     PlayStrips(j);
   }
+  DropStandIn(j);  // no-op unless both paths gave up early
   winrt::uninit_apartment();
   { std::lock_guard<std::mutex> l(s_mx); s_busy.erase(j.src); }
   s_running--;
@@ -751,6 +800,7 @@ bool Launch(HWND h, bool restore) {
     if (s_busy.count(h) || (int)s_busy.size() >= kMaxAtOnce) return false;
     s_busy.insert(h);
   }
+  if (!restore) ShowStandIn(j);
   s_running++;
   std::thread(Play, j).detach();
   return true;

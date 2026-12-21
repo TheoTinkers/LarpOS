@@ -1,9 +1,27 @@
 #include "common.h"
+#include <shellscalingapi.h>
+#pragma comment(lib, "shcore.lib")
 
 std::vector<Surface*> g_surfaces;
 Surface* g_painting = nullptr;
 ID2D1DCRenderTarget* g_dcrt = nullptr;
 static bool s_selfMove = false;
+float g_inputScale = 0;
+namespace {
+struct InputScope {  // nests: a message sent from inside another surface's handler restores the outer scale
+  float old;
+  explicit InputScope(float s) : old(g_inputScale) { g_inputScale = s; }
+  ~InputScope() { g_inputScale = old; }
+};
+}
+
+float MonitorScale(HMONITOR m) {
+  MONITORINFO mi{sizeof(mi)};
+  if (!m || !GetMonitorInfoW(m, &mi) || (mi.dwFlags & MONITORINFOF_PRIMARY)) return G.scale;
+  UINT dx = 0, dy = 0;
+  return SUCCEEDED(GetDpiForMonitor(m, MDT_EFFECTIVE_DPI, &dx, &dy)) && dx ? dx / 96.f : G.scale;
+}
+float RectScale(const RECT& r) { return IsRectEmpty(&r) ? G.scale : MonitorScale(MonitorFromRect(&r, MONITOR_DEFAULTTONEAREST)); }
 
 // A DCRenderTarget that reports D2DERR_RECREATE_TARGET is dead (GPU driver reset). Painting on against a
 // lost device is what AV'd inside the first CreateShell paint on affected systems, so rebuild the target
@@ -31,7 +49,7 @@ static void CALLBACK PassTick(HWND h, UINT, UINT_PTR, DWORD) {
   auto* s = (Surface*)GetWindowLongPtrW(h, GWLP_USERDATA);
   POINT p; RECT r;
   if (!s || !IsWindowVisible(h) || !GetCursorPos(&p) || !GetWindowRect(h, &r) || !PtInRect(&r, p)) { PassEnd(h); return; }
-  if (s->OnNcHit(p.x / G.scale - s->x, p.y / G.scale - s->y) != HTTRANSPARENT) PassEnd(h);
+  if (s->OnNcHit(p.x / s->Sc() - s->x, p.y / s->Sc() - s->y) != HTTRANSPARENT) PassEnd(h);
 }
 static void PassBegin(HWND h) {
   LONG ex = GetWindowLongW(h, GWL_EXSTYLE);
@@ -50,7 +68,15 @@ static LRESULT CALLBACK SurfaceProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
   if (!s) return DefWindowProcW(h, m, wp, lp);
   static const UINT kTestQuery = RegisterWindowMessageW(L"LarpOS.TestQuery");
   if (m == kTestQuery) return s->OnTestQuery(wp, lp);
-  float sc = G.scale;
+  // Glass tests: wp 0 = displays with a captured frame | 0x100 when this surface's glass is lensed now;
+  // wp 1 = rebuild the capture sessions as a display change does (exercises hot-plug without a monitor).
+  static const UINT kGlassTest = RegisterWindowMessageW(L"LarpOS.GlassTest");
+  if (m == kGlassTest) {
+    if (wp == 1) { CaptureDisplaysChanged(true); return 1; }
+    return CaptureDisplaysWithFrames() | (BackdropLensOn(s) ? 0x100 : 0);
+  }
+  float sc = s->Sc();
+  InputScope scope(s->dpiScale);
   switch (m) {
     case WM_MOUSEACTIVATE:
       if (GetWindowLongW(h, GWL_EXSTYLE) & WS_EX_NOACTIVATE) return MA_NOACTIVATE;
@@ -86,6 +112,9 @@ static LRESULT CALLBACK SurfaceProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
       return 0;
     case WM_TIMER: s->OnTimer(wp); return 0;
     case WM_ACTIVATE: s->OnActivate(LOWORD(wp) != WA_INACTIVE); break;
+    case WM_WINDOWPOSCHANGING:
+      if (s->pinBottom) ((WINDOWPOS*)lp)->hwndInsertAfter = HWND_BOTTOM;
+      break;
     case WM_WINDOWPOSCHANGED: {
       auto* wpos = (WINDOWPOS*)lp;
       if (!s_selfMove && !(wpos->flags & SWP_NOSIZE) && s->visible) {
@@ -105,10 +134,29 @@ static LRESULT CALLBACK SurfaceProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
     case WM_SETTINGCHANGE:
       // Every surface gets this broadcast; RegenerateWallpaper skips the reload when nothing changed.
       if ((wp == SPI_SETDESKWALLPAPER || wp == SPI_SETDESKPATTERN) && RegenerateWallpaper()) RenderAll();
+      if (wp == SPI_SETWORKAREA && s->pinBottom && s->visible) { s->Layout(); s->Render(); }  // desktop icons refit
       break;
     case WM_SYSCOLORCHANGE: if (RegenerateWallpaper()) RenderAll(); break;  // solid-colour background changed
     case WM_DISPLAYCHANGE: ShellDisplayChanged(); break;
-    case WM_DPICHANGED: ShellDisplayChanged(); return 0;  // the shell re-lays out its own surfaces at the new scale
+    case WM_DPICHANGED:
+      // A window dragged onto a display with another scale: keep its size in DIPs at the new scale. Windows'
+      // suggested rect does that around the pointer; WM_WINDOWPOSCHANGED below re-reads x/y/w/h at the new scale.
+      // Windows also sends it after LarpOS's own moves, which already laid the window out at the new display's scale.
+      if (s->followDpi && s->visible && std::fabs(LOWORD(wp) / 96.f - s->Sc()) > 0.001f) {
+        float ns = LOWORD(wp) / 96.f;
+        HMONITOR mon = MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST);
+        MONITORINFO mi{sizeof(mi)};
+        bool main = GetMonitorInfoW(mon, &mi) && (mi.dwFlags & MONITORINFOF_PRIMARY);
+        s->dpiScale = main ? 0 : ns;
+        const RECT* r = (const RECT*)lp;
+        SetWindowPos(h, nullptr, r->left, r->top, r->right - r->left, r->bottom - r->top, SWP_NOZORDER | SWP_NOACTIVATE);
+        float k = s->Sc();
+        s->x = r->left / k; s->y = r->top / k; s->w = (r->right - r->left) / k; s->h = (r->bottom - r->top) / k;
+        s->Layout();
+        s->Render();
+      }
+      ShellDisplayChanged();  // the shell re-lays out its own surfaces at the new scale
+      return 0;
   }
   return DefWindowProcW(h, m, wp, lp);
 }
@@ -130,8 +178,9 @@ void Surface::Create(DWORD ex, bool activatable) {
     reg = true;
   }
   DWORD exs = WS_EX_LAYERED | ex | (activatable ? 0 : (WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW));
-  hwnd = CreateWindowExW(exs, L"LarpOSSurface", L"LarpOS", WS_POPUP, int(x * G.scale), int(y * G.scale),
-                         std::max(1, int(w * G.scale)), std::max(1, int(h * G.scale)), nullptr, nullptr, g_inst, this);
+  float sc = Sc();
+  hwnd = CreateWindowExW(exs, L"LarpOSSurface", L"LarpOS", WS_POPUP, int(x * sc), int(y * sc),
+                         std::max(1, int(w * sc)), std::max(1, int(h * sc)), nullptr, nullptr, g_inst, this);
   g_surfaces.push_back(this);
 }
 
@@ -159,7 +208,9 @@ void Surface::Move(float nx, float ny, float nw, float nh) {
 void Surface::Render() {
   if (!hwnd || !visible) return;
   if (!EnsureDcTarget()) return;
-  int pw = std::max(1, (int)std::ceil(w * G.scale)), ph = std::max(1, (int)std::ceil(h * G.scale));
+  float sc = Sc();
+  g_dcrt->SetDpi(96.f * sc, 96.f * sc);  // one shared target; each surface paints at its own display's DPI
+  int pw = std::max(1, (int)std::ceil(w * sc)), ph = std::max(1, (int)std::ceil(h * sc));
   if (!memdc) memdc = CreateCompatibleDC(nullptr);
   if (pw != dibW || ph != dibH) {
     if (dib) DeleteObject(dib);
@@ -183,9 +234,9 @@ void Surface::Render() {
   g_painting = nullptr;
   HRESULT hr = g_dcrt->EndDraw();
   if (hr == D2DERR_RECREATE_TARGET) { g_dcrt->Release(); g_dcrt = nullptr; return; }  // EnsureDcTarget rebuilds it
-  POINT dst{int(std::lround(x * G.scale)), int(std::lround(y * G.scale))}, src{0, 0};
+  POINT dst{int(std::lround(x * sc)), int(std::lround(y * sc))}, src{0, 0};
   SIZE sz{pw, ph};
-  BLENDFUNCTION bf{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
+  BLENDFUNCTION bf{AC_SRC_OVER, 0, alpha, AC_SRC_ALPHA};
   // Glass backdrop first and committed, so DWM gets it and the layered window in the same frame (#12).
   BackdropSync(this, dst.x, dst.y, pw, ph);
   BackdropCommit();

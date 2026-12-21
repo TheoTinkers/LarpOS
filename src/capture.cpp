@@ -18,6 +18,7 @@
 #include <winrt/Windows.Security.Authorization.AppCapabilityAccess.h>
 #include <atomic>
 #include <mutex>
+#include <memory>
 #include <thread>
 #include <unordered_map>
 #pragma comment(lib, "d3d11.lib")
@@ -30,19 +31,26 @@ void BackdropCaptureFrame(const std::vector<RECT>& dirty, bool all);  // backdro
 void BackdropWriteStats(FILE* f);                                      // backdrop.cpp
 
 namespace {
-std::mutex s_mx;  // guards the pending frame and its dirty rects (frame-pool thread vs. main thread)
-wgc::Direct3D11CaptureFrame s_pending{nullptr};
-std::vector<RECT> s_pendDirty;
-bool s_pendAll = false;
+// One capture per display. The Dock and menus can sit on any display; glass on a display without a capture falls
+// back to the flat DWM blur, which can trail the Dock's magnification by a frame (#12).
+struct Cap {
+  HMONITOR mon = nullptr;
+  RECT rc{};                                     // the display in screen pixels; bitmap pixel (0,0) is its top-left
+  wgc::Direct3D11CaptureFrame pending{nullptr};  // s_mx
+  std::vector<RECT> pendDirty;                   // s_mx
+  bool pendAll = false;                          // s_mx
+  Com<ID3D11Texture2D> last;  // newest composed frame without LarpOS's glass, shader-readable for Direct2D
+  Com<ID2D1Bitmap1> lastBmp;
+  UINT w = 0, h = 0;
+  bool haveFrame = false;
+  unsigned frames = 0;
+};
+std::mutex s_mx;  // guards each Cap's pending frame and dirty rects (frame-pool thread vs. main thread)
+std::vector<std::unique_ptr<Cap>> s_caps;  // replaced only while the capture thread is stopped
 
 Com<ID3D11Device> s_dev;
 Com<ID3D11DeviceContext> s_ctx;  // main thread only
 Com<ID2D1Device> s_d2d;
-Com<ID3D11Texture2D> s_last;     // newest composed frame without LarpOS's glass, shader-readable for Direct2D
-Com<ID2D1Bitmap1> s_lastBmp;
-UINT s_lastW = 0, s_lastH = 0;
-bool s_haveFrame = false;
-RECT s_mon{};
 std::atomic<int> s_state{0};  // 0 off, 1 starting, 2 running, -1 unavailable
 std::atomic<bool> s_posted{false};
 std::atomic<unsigned> s_frames{0};
@@ -50,6 +58,7 @@ HWND s_notify = nullptr;
 HANDLE s_quit = nullptr;
 std::thread s_thread;
 int s_access = -1;  // AppCapabilityAccessStatus for borderless capture (4 = allowed)
+unsigned s_restarts = 0;
 
 struct Excl { bool excluded = false, failed = false; unsigned readyAfter = 0; };
 std::unordered_map<HWND, Excl> s_excl;
@@ -57,7 +66,23 @@ std::unordered_map<HWND, Excl> s_excl;
 struct Stats { unsigned msgs = 0, draws = 0, skipped = 0, allFrames = 0, rects = 0; double copyMs = 0, drawMs = 0, maxDrawMs = 0; RECT lastRect{}; } s_st;
 double Ms(LARGE_INTEGER a, LARGE_INTEGER b) { LARGE_INTEGER f; QueryPerformanceFrequency(&f); return (b.QuadPart - a.QuadPart) * 1000.0 / f.QuadPart; }
 
-void OnFrame(const wgc::Direct3D11CaptureFramePool& pool) {
+BOOL CALLBACK AddMonitor(HMONITOR m, HDC, LPRECT, LPARAM lp) {
+  MONITORINFO mi{sizeof(mi)};
+  if (GetMonitorInfoW(m, &mi)) {
+    auto c = std::make_unique<Cap>();
+    c->mon = m; c->rc = mi.rcMonitor;
+    reinterpret_cast<std::vector<std::unique_ptr<Cap>>*>(lp)->push_back(std::move(c));
+  }
+  return TRUE;
+}
+
+Cap* CapAt(POINT p) {
+  HMONITOR m = MonitorFromPoint(p, MONITOR_DEFAULTTONEAREST);
+  for (auto& c : s_caps) if (c->mon == m) return c.get();
+  return nullptr;
+}
+
+void OnFrame(const wgc::Direct3D11CaptureFramePool& pool, Cap* c) {
   try {  // every throwing accessor here would otherwise std::terminate the process from this callback thread
   auto frame = pool.TryGetNextFrame();
   if (!frame) return;
@@ -74,21 +99,21 @@ void OnFrame(const wgc::Direct3D11CaptureFramePool& pool) {
   }
   {
     std::lock_guard<std::mutex> l(s_mx);
-    if (s_pending) s_pending.Close();  // the main thread hasn't taken the last one: keep only the newest
-    s_pending = frame;
-    s_pendDirty.insert(s_pendDirty.end(), dirty.begin(), dirty.end());
-    s_pendAll |= all;
+    if (c->pending) c->pending.Close();  // the main thread hasn't taken the last one: keep only the newest
+    c->pending = frame;
+    c->pendDirty.insert(c->pendDirty.end(), dirty.begin(), dirty.end());
+    c->pendAll |= all;
   }
   s_frames++;
   if (!s_posted.exchange(true)) PostMessageW(s_notify, WM_APP + 7, 0, 0);
   } catch (...) {}
 }
 
-void CaptureThread(HMONITOR mon) {
+void CaptureThread(std::vector<Cap*> caps) {
   try { winrt::init_apartment(winrt::apartment_type::multi_threaded); }
   catch (...) { s_state = -1; PostMessageW(s_notify, WM_APP + 7, 0, 0); return; }
-  wgc::Direct3D11CaptureFramePool pool{nullptr};
-  wgc::GraphicsCaptureSession session{nullptr};
+  std::vector<wgc::Direct3D11CaptureFramePool> pools;
+  std::vector<wgc::GraphicsCaptureSession> sessions;
   try {
     if (!wgc::GraphicsCaptureSession::IsSupported()) throw winrt::hresult_error(E_NOTIMPL);
     Com<IDXGIDevice> dxgi;
@@ -97,28 +122,61 @@ void CaptureThread(HMONITOR mon) {
     winrt::check_hresult(CreateDirect3D11DeviceFromDXGIDevice(dxgi, insp.put()));
     auto device = insp.as<wgd::Direct3D11::IDirect3DDevice>();
     auto interop = winrt::get_activation_factory<wgc::GraphicsCaptureItem, IGraphicsCaptureItemInterop>();
-    wgc::GraphicsCaptureItem item{nullptr};
-    winrt::check_hresult(interop->CreateForMonitor(mon, winrt::guid_of<wgc::GraphicsCaptureItem>(), winrt::put_abi(item)));
     // Unpackaged apps are granted borderless capture on request; without it Windows draws a yellow capture border.
-    try { s_access = (int)wgc::GraphicsCaptureAccess::RequestAccessAsync(wgc::GraphicsCaptureAccessKind::Borderless).get(); } catch (...) {}
-    pool = wgc::Direct3D11CaptureFramePool::CreateFreeThreaded(device, wgd::DirectXPixelFormat::B8G8R8A8UIntNormalized, 2, item.Size());
-    session = pool.CreateCaptureSession(item);
-    session.IsCursorCaptureEnabled(false);
-    try { session.IsBorderRequired(false); } catch (...) {}
-    try { session.DirtyRegionMode(wgc::GraphicsCaptureDirtyRegionMode::ReportOnly); } catch (...) {}
-    // Every captured frame costs DWM a full-screen composition pass; 30 fps keeps that to a few percent of the GPU
-    // while the heavily blurred backdrop still follows windows moving behind the glass.
-    try { session.MinUpdateInterval(winrt::Windows::Foundation::TimeSpan(std::chrono::milliseconds(33))); } catch (...) {}
-    pool.FrameArrived([](const wgc::Direct3D11CaptureFramePool& p, const winrt::Windows::Foundation::IInspectable&) { OnFrame(p); });
-    session.StartCapture();
+    if (s_access < 0)
+      try { s_access = (int)wgc::GraphicsCaptureAccess::RequestAccessAsync(wgc::GraphicsCaptureAccessKind::Borderless).get(); } catch (...) {}
+    for (Cap* c : caps) {
+      try {  // a display that refuses capture keeps the DWM glass; the others still lens
+        wgc::GraphicsCaptureItem item{nullptr};
+        winrt::check_hresult(interop->CreateForMonitor(c->mon, winrt::guid_of<wgc::GraphicsCaptureItem>(), winrt::put_abi(item)));
+        auto pool = wgc::Direct3D11CaptureFramePool::CreateFreeThreaded(device, wgd::DirectXPixelFormat::B8G8R8A8UIntNormalized, 2, item.Size());
+        auto session = pool.CreateCaptureSession(item);
+        pools.push_back(pool);
+        session.IsCursorCaptureEnabled(false);
+        try { session.IsBorderRequired(false); } catch (...) {}
+        try { session.DirtyRegionMode(wgc::GraphicsCaptureDirtyRegionMode::ReportOnly); } catch (...) {}
+        // Every captured frame costs DWM a composition pass of that display; 30 fps keeps that to a few percent of the
+        // GPU while the heavily blurred backdrop still follows windows moving behind the glass.
+        try { session.MinUpdateInterval(winrt::Windows::Foundation::TimeSpan(std::chrono::milliseconds(33))); } catch (...) {}
+        pool.FrameArrived([c](const wgc::Direct3D11CaptureFramePool& p, const winrt::Windows::Foundation::IInspectable&) { OnFrame(p, c); });
+        session.StartCapture();
+        sessions.push_back(session);
+      } catch (...) {}
+    }
+    if (sessions.empty()) throw winrt::hresult_error(E_FAIL);
     s_state = 2;
   } catch (...) {
+    for (auto& p : pools) try { p.Close(); } catch (...) {}
     s_state = -1;
     PostMessageW(s_notify, WM_APP + 7, 0, 0);  // main thread puts the DWM backdrop back
     return;
   }
   WaitForSingleObject(s_quit, INFINITE);
-  try { session.Close(); pool.Close(); } catch (...) {}
+  for (auto& s : sessions) try { s.Close(); } catch (...) {}
+  for (auto& p : pools) try { p.Close(); } catch (...) {}
+}
+
+void StartThread() {
+  std::vector<Cap*> caps;
+  for (auto& c : s_caps) caps.push_back(c.get());
+  ResetEvent(s_quit);
+  s_state = 1;
+  try {
+    s_thread = std::thread(CaptureThread, caps);
+  } catch (...) {  // thread-creation failure must not throw out of startup
+    s_state = -1;
+  }
+}
+
+void StopThread() {
+  if (s_quit) SetEvent(s_quit);
+  if (s_thread.joinable()) s_thread.join();
+  std::lock_guard<std::mutex> l(s_mx);
+  for (auto& c : s_caps) {
+    if (c->pending) { c->pending.Close(); c->pending = nullptr; }
+    c->lastBmp.reset(); c->last.reset();
+    c->haveFrame = false;
+  }
 }
 }  // namespace
 
@@ -135,25 +193,30 @@ void CaptureStart(HWND notify) {
   if (!G.d2d || FAILED(s_dev->QueryInterface(__uuidof(IDXGIDevice), (void**)&dxgi)) || FAILED(G.d2d->CreateDevice(dxgi, &s_d2d))) {
     s_state = -1; return;
   }
-  HMONITOR mon = MonitorFromPoint({0, 0}, MONITOR_DEFAULTTOPRIMARY);
-  MONITORINFO mi{sizeof(mi)};
-  GetMonitorInfoW(mon, &mi);
-  s_mon = mi.rcMonitor;
+  EnumDisplayMonitors(nullptr, nullptr, AddMonitor, (LPARAM)&s_caps);
   s_quit = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-  if (!s_quit) { s_state = -1; return; }
-  s_state = 1;
-  try {
-    s_thread = std::thread(CaptureThread, mon);
-  } catch (...) {  // thread-creation failure must not throw out of startup
-    s_state = -1;
-    CloseHandle(s_quit);
-    s_quit = nullptr;
-  }
+  if (!s_quit || s_caps.empty()) { s_state = -1; return; }
+  StartThread();
+}
+
+// ApplyDisplayChange: a display plugged in, removed, moved or resized. Same device (backdrop.cpp's DirectComposition
+// device is built on it), new sessions. Glass on a display goes to the DWM blur until its first new frame.
+void CaptureDisplaysChanged(bool force) {
+  if (s_state != 2) return;
+  std::vector<std::unique_ptr<Cap>> now;
+  EnumDisplayMonitors(nullptr, nullptr, AddMonitor, (LPARAM)&now);
+  bool same = now.size() == s_caps.size();
+  for (size_t i = 0; same && i < now.size(); i++) same = now[i]->mon == s_caps[i]->mon && EqualRect(&now[i]->rc, &s_caps[i]->rc);
+  if ((same && !force) || now.empty()) return;
+  StopThread();
+  s_caps = std::move(now);
+  s_restarts++;
+  StartThread();
+  RenderAll();
 }
 
 void CaptureStop() {
-  if (s_quit) SetEvent(s_quit);
-  if (s_thread.joinable()) s_thread.join();
+  StopThread();
   if (s_quit) { CloseHandle(s_quit); s_quit = nullptr; }
   wchar_t path[MAX_PATH];
   if (GetEnvironmentVariableW(L"LARPOS_GLASS_STATS", path, MAX_PATH)) {
@@ -167,24 +230,26 @@ void CaptureStop() {
               s_st.skipped, s_st.draws ? s_st.drawMs / s_st.draws : 0.0, s_st.maxDrawMs, ex, fail);
       fprintf(f, "frames_all_dirty,%u\ndirty_rects,%u\nlast_dirty_rect,%ld,%ld,%ld,%ld\n", s_st.allFrames, s_st.rects,
               s_st.lastRect.left, s_st.lastRect.top, s_st.lastRect.right, s_st.lastRect.bottom);
+      fprintf(f, "displays_captured,%zu\ncapture_restarts,%u\n", s_caps.size(), s_restarts);
+      for (size_t i = 0; i < s_caps.size(); i++) {
+        auto& c = *s_caps[i];
+        fprintf(f, "display%zu,%ld,%ld,%ld,%ld,frames=%u\n", i, c.rc.left, c.rc.top, c.rc.right, c.rc.bottom, c.frames);
+      }
       BackdropWriteStats(f);
       fclose(f);
     }
   }
-  std::lock_guard<std::mutex> l(s_mx);
-  if (s_pending) { s_pending.Close(); s_pending = nullptr; }
-  s_lastBmp.reset(); s_last.reset();
 }
 
 // Keeps a window out of the capture so the glass never refracts itself. A window that is already on screen may
-// still be in the newest frame, so its captured backdrop is used only from the second frame after.
+// still be in the newest frame, so its captured backdrop is used only from the second frame (per display) after.
 void CaptureExcludeWindow(HWND h) {
   if (!CaptureGlassExpected() || s_state < 0 || !h) return;
   Excl& e = s_excl[h];
   if (e.excluded || e.failed) return;
   if (SetWindowDisplayAffinity(h, WDA_EXCLUDEFROMCAPTURE)) {
     e.excluded = true;
-    e.readyAfter = IsWindowVisible(h) ? s_frames.load() + 2 : 0;
+    e.readyAfter = IsWindowVisible(h) ? s_frames.load() + 2 * (unsigned)std::max<size_t>(1, s_caps.size()) : 0;
   } else {
     e.failed = true;  // pre-2004 Windows: this surface keeps the DWM backdrop
   }
@@ -193,33 +258,47 @@ void CaptureExclude(Surface* s) {
   if (s->hwnd && s->sysBackdrop && !s->glass.empty()) CaptureExcludeWindow(s->hwnd);
 }
 
-bool CaptureUsable(HWND h) {
-  if (s_state != 2 || !s_haveFrame) return false;
-  auto it = s_excl.find(h);
-  return it != s_excl.end() && it->second.excluded && s_frames.load() >= it->second.readyAfter;
+int CaptureDisplaysWithFrames() {
+  int n = 0;
+  if (s_state == 2) for (auto& c : s_caps) n += c->haveFrame;
+  return n;
+}
+
+bool CaptureCovers(POINT p) {
+  if (s_state != 2) return false;
+  Cap* c = CapAt(p);
+  return c && c->haveFrame;
+}
+
+// Decided from where Render() is about to put the surface, which may be a different display than its window now.
+bool CaptureUsable(Surface* s) {
+  if (s_state != 2 || !s->hwnd) return false;
+  auto it = s_excl.find(s->hwnd);
+  if (it == s_excl.end() || !it->second.excluded || s_frames.load() < it->second.readyAfter) return false;
+  return CaptureCovers({(LONG)std::lround((s->x + s->w / 2) * s->Sc()), (LONG)std::lround((s->y + s->h / 2) * s->Sc())});
 }
 
 ID2D1Device* CaptureD2DDevice() { return s_d2d; }
-RECT CaptureMonitor() { return s_mon; }
 
-// The newest frame as a Direct2D bitmap; pixel (0,0) is the primary monitor's top-left (CaptureMonitor()).
-ID2D1Bitmap1* CaptureScreenBitmap(ID2D1DeviceContext* dc) {
-  if (!s_last) return nullptr;
-  if (!s_lastBmp) {
+ID2D1Bitmap1* CaptureScreenBitmap(ID2D1DeviceContext* dc, POINT p, RECT* mon) {
+  Cap* c = CapAt(p);
+  if (!c || !c->last) return nullptr;
+  if (!c->lastBmp) {
     Com<IDXGISurface> surf;
-    if (FAILED(s_last->QueryInterface(__uuidof(IDXGISurface), (void**)&surf))) return nullptr;
+    if (FAILED(c->last->QueryInterface(__uuidof(IDXGISurface), (void**)&surf))) return nullptr;
     auto bp = D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS_NONE,
                                       D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE), 96.f, 96.f);
-    if (FAILED(dc->CreateBitmapFromDxgiSurface(surf, &bp, &s_lastBmp))) return nullptr;
+    if (FAILED(dc->CreateBitmapFromDxgiSurface(surf, &bp, &c->lastBmp))) return nullptr;
   }
-  return s_lastBmp;
+  *mon = c->rc;
+  return c->lastBmp;
 }
 
 unsigned CaptureFrameSeq() { return s_st.msgs; }
 void CaptureNoteDraw(double ms) { s_st.draws++; s_st.drawMs += ms; s_st.maxDrawMs = std::max(s_st.maxDrawMs, ms); }
 void CaptureNoteSkip() { s_st.skipped++; }
 
-// Main window, WM_APP + 7: a new frame arrived (or capture failed).
+// Main window, WM_APP + 7: new frames arrived (or capture failed).
 void CaptureOnFrame() {
   s_posted = false;
   s_st.msgs++;
@@ -228,46 +307,55 @@ void CaptureOnFrame() {
     RenderAll();
     return;
   }
-  wgc::Direct3D11CaptureFrame frame{nullptr};
-  std::vector<RECT> dirty;
-  bool all;
-  {
-    std::lock_guard<std::mutex> l(s_mx);
-    frame = s_pending;
-    s_pending = nullptr;
-    dirty.swap(s_pendDirty);
-    all = s_pendAll;
-    s_pendAll = false;
+  std::vector<RECT> dirty;  // screen pixels; a fully dirty frame adds its whole display
+  bool first = false;
+  for (auto& cp : s_caps) {
+    Cap& c = *cp;
+    wgc::Direct3D11CaptureFrame frame{nullptr};
+    std::vector<RECT> d;
+    bool all;
+    {
+      std::lock_guard<std::mutex> l(s_mx);
+      frame = c.pending;
+      c.pending = nullptr;
+      d.swap(c.pendDirty);
+      all = c.pendAll;
+      c.pendAll = false;
+    }
+    if (!frame) continue;
+    LARGE_INTEGER t0, t1;
+    QueryPerformanceCounter(&t0);
+    Com<ID3D11Texture2D> tex;
+    // try_as (not as): .as<>() throws on a raced/closed frame surface, and a throw escaping MainProc terminates the app.
+    auto access = frame.Surface().try_as<::Windows::Graphics::DirectX::Direct3D11::IDirect3DDxgiInterfaceAccess>();
+    if (!access || FAILED(access->GetInterface(__uuidof(ID3D11Texture2D), (void**)&tex))) { frame.Close(); continue; }
+    D3D11_TEXTURE2D_DESC td;
+    tex->GetDesc(&td);
+    if (!c.last || td.Width != c.w || td.Height != c.h) {
+      c.lastBmp.reset(); c.last.reset();
+      D3D11_TEXTURE2D_DESC cd = td;
+      cd.Usage = D3D11_USAGE_DEFAULT; cd.BindFlags = D3D11_BIND_SHADER_RESOURCE; cd.CPUAccessFlags = 0; cd.MiscFlags = 0;
+      if (FAILED(s_dev->CreateTexture2D(&cd, nullptr, &c.last))) { frame.Close(); continue; }
+      c.w = td.Width; c.h = td.Height;
+      all = true;
+    }
+    s_ctx->CopyResource(c.last, tex);  // GPU-side; the frame goes straight back to the pool
+    frame.Close();
+    QueryPerformanceCounter(&t1);
+    s_st.copyMs += Ms(t0, t1);
+    c.frames++;
+    for (auto& r : d) OffsetRect(&r, c.rc.left, c.rc.top);
+    s_st.allFrames += all; s_st.rects += (unsigned)d.size();
+    if (!d.empty()) s_st.lastRect = d.back();
+    if (all) d.assign(1, c.rc);
+    dirty.insert(dirty.end(), d.begin(), d.end());
+    if (!c.haveFrame) { c.haveFrame = true; first = true; }
   }
-  if (!frame) return;
-  LARGE_INTEGER t0, t1;
-  QueryPerformanceCounter(&t0);
-  Com<ID3D11Texture2D> tex;
-  // try_as (not as): .as<>() throws on a raced/closed frame surface, and a throw escaping MainProc terminates the app.
-  auto access = frame.Surface().try_as<::Windows::Graphics::DirectX::Direct3D11::IDirect3DDxgiInterfaceAccess>();
-  if (!access || FAILED(access->GetInterface(__uuidof(ID3D11Texture2D), (void**)&tex))) { frame.Close(); return; }
-  D3D11_TEXTURE2D_DESC d;
-  tex->GetDesc(&d);
-  if (!s_last || d.Width != s_lastW || d.Height != s_lastH) {
-    s_lastBmp.reset(); s_last.reset();
-    D3D11_TEXTURE2D_DESC c = d;
-    c.Usage = D3D11_USAGE_DEFAULT; c.BindFlags = D3D11_BIND_SHADER_RESOURCE; c.CPUAccessFlags = 0; c.MiscFlags = 0;
-    if (FAILED(s_dev->CreateTexture2D(&c, nullptr, &s_last))) { frame.Close(); return; }
-    s_lastW = d.Width; s_lastH = d.Height;
-    all = true;
-  }
-  s_ctx->CopyResource(s_last, tex);  // GPU-side; the frame goes straight back to the pool
-  frame.Close();
-  QueryPerformanceCounter(&t1);
-  s_st.copyMs += Ms(t0, t1);
-  for (auto& r : dirty) OffsetRect(&r, s_mon.left, s_mon.top);
-  s_st.allFrames += all; s_st.rects += (unsigned)dirty.size();
-  if (!dirty.empty()) s_st.lastRect = dirty.back();
-  if (!s_haveFrame) { s_haveFrame = true; RenderAll(); return; }  // Glass() switches every surface to lensed shapes
+  if (first) RenderAll();  // Glass() switches surfaces on that display to lensed shapes
   // Surfaces still on the DWM fallback (just excluded) switch over once their exclusion has reached the capture.
   for (auto* s : g_surfaces)
-    if (s->visible && s->sysBackdrop && !s->glass.empty() && !s->capGlass && CaptureUsable(s->hwnd)) s->Render();
-  BackdropCaptureFrame(dirty, all);
+    if (s->visible && s->sysBackdrop && !s->glass.empty() && !s->capGlass && CaptureUsable(s)) s->Render();
+  BackdropCaptureFrame(dirty, false);
 }
 
 // --bench: per-frame cost of the capture-glass lens (LensedBackdrop, as DrawLens runs it each frame) on a busy

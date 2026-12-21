@@ -10,6 +10,7 @@ static bool s_hideTaskbar = true, s_taskbarHidden = false;
 // Other displays get LarpOS's menu bar (shell.cpp), so their taskbars hide too; --keep-secondary-taskbar keeps them.
 static bool s_hideSecondaryTaskbars = true;
 static const UINT HK_SPOTLIGHT = 1;
+static const UINT HK_MISSION = 2;  // Ctrl+Up, Mission Control
 
 static HWND s_main = nullptr, s_trayWnd = nullptr;
 static bool s_peeking = false;
@@ -109,7 +110,8 @@ static void FullscreenTick() {
     // display as it was; LarpOS's Finder, the desktop or no window at all count as nothing full screen.
     bool ownPopup = pid == GetCurrentProcessId() && (GetWindowLongW(fg, GWL_EXSTYLE) & WS_EX_TOPMOST);
     lastKeep = fg && (ownPopup || IsShellUi(fg));
-    lastIgnored = lastKeep || !fg || fg == GetShellWindow() || !wcscmp(cls, L"WorkerW") || !wcscmp(cls, L"Progman");
+    lastIgnored = lastKeep || !fg || fg == GetShellWindow() || !wcscmp(cls, L"WorkerW") || !wcscmp(cls, L"Progman") ||
+                  IsDesktopSurface(fg);  // LarpOS's own desktop, focused for its icons, covers the screen but isn't an app
   }
   if (!lastKeep) MaximizeButtonCheck(fg, !lastIgnored && !IsIconic(fg));
   RECT r{};
@@ -680,6 +682,7 @@ static LRESULT CALLBACK MainProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
   switch (m) {
     case WM_HOTKEY:
       if (wp == HK_SPOTLIGHT) ShowSpotlight(!SpotlightVisible());
+      if (wp == HK_MISSION) ToggleMissionControl();
       return 0;
     case WM_TIMER:
       if (wp == TIMER_PEEK) PeekTick();
@@ -755,6 +758,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     else if (a == L"--no-chroma") g_chroma = 0;
     else if (a == L"--no-capture-glass") g_captureGlass = false;
     else if (a == L"--finder-scroll" && i + 1 < argc) { extern float g_finderSnapScroll; g_finderSnapScroll = (float)_wtof(argv[++i]); }
+    else if (a == L"--finder-view" && i + 1 < argc) { extern int g_finderSnapView; g_finderSnapView = _wtoi(argv[++i]); }
+    else if (a == L"--desktop-icons") { extern bool g_deskSnap; g_deskSnap = true; }  // snapshots: sample desktop icons
     else if (a == L"--wallpaper-file" && i + 1 < argc) g_wallpaperFile = argv[i++];
     else if (a == L"--battery" && i + 1 < argc) {  // snapshots: fake the menu bar battery
       extern int g_battSimPct, g_battSimState;
@@ -780,6 +785,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     MessageBoxW(nullptr, L"COM failed to initialise.", L"LarpOS", MB_ICONERROR);
     return 1;
   }
+  OleInitialize(nullptr);  // drag and drop (dragdrop.cpp); joins the apartment opened above
 
   HANDLE mutex = nullptr;
   if (!g_snapshot) {
@@ -941,12 +947,14 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
   WallpaperWatchStart();
   // Alt+Space opens Spotlight (Win+Space is reserved by Windows for input switching).
   RegisterHotKey(main, HK_SPOTLIGHT, MOD_ALT | MOD_NOREPEAT, VK_SPACE);
+  RegisterHotKey(main, HK_MISSION, MOD_CONTROL | MOD_NOREPEAT, VK_UP);  // macOS's Mission Control shortcut
   StartKeysStart();  // also for F11 out of full screen; with --keep-start-menu it leaves the Win key alone
   s_keysStarted = true;
 
   MSG msg;
   while (GetMessageW(&msg, nullptr, 0, 0) > 0) { TranslateMessage(&msg); DispatchMessageW(&msg); }
   UnregisterHotKey(main, HK_SPOTLIGHT);
+  UnregisterHotKey(main, HK_MISSION);
   StartKeysStop(1000);
   RestoreAppFullScreens();
   WallpaperWatchStop();

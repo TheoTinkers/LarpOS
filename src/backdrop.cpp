@@ -2,7 +2,7 @@
 // About). It lives in a click-through companion window kept directly below the surface's layered window; the
 // layered window on top adds tint, sheen and the specular rim.
 // Lensed glass (the normal case): Direct2D bends the captured screen pixels (capture.cpp) into one DirectComposition
-// surface covering every shape. Fallback (no capture yet, a display the capture doesn't cover): DWM blurs whatever is
+// surface covering every shape. Fallback (that display has no captured frame yet, or refused capture): DWM blurs what is
 // really behind through a Windows.UI.Composition host backdrop brush, one rounded sprite per Glass() call.
 #include "common.h"
 #include <dwmapi.h>
@@ -27,7 +27,7 @@ struct Backdrop {
   std::vector<GlassShape> shapes;
   RECT rc{};
   bool lens = false, stale = false;
-  bool offCapture = false;  // on a display the capture doesn't cover (only the main one is captured): DWM glass
+  bool offCapture = false;  // on a display with no captured frame yet (just plugged in, capture refused): DWM glass
   winrt::com_ptr<IDCompositionTarget> lensTarget;
   winrt::com_ptr<IDCompositionVisual2> lensVisual;
   winrt::com_ptr<IDCompositionVirtualSurface> lensSurf;
@@ -157,12 +157,12 @@ void DrawLens(Backdrop& b, int wx, int wy) {
   dc->SetTransform(D2D1::Matrix3x2F::Identity());
   dc->PushAxisAlignedClip(RF((float)off.x, (float)off.y, (float)(off.x + w), (float)(off.y + h)), D2D1_ANTIALIAS_MODE_ALIASED);
   dc->Clear(D2D1::ColorF(0, 0, 0, 0));
-  ID2D1Bitmap1* scr = CaptureScreenBitmap(dc);
-  RECT mon = CaptureMonitor();
-  float sx = float(wx - mon.left), sy = float(wy - mon.top);           // window origin in screen-bitmap pixels
   float ox = float(off.x - b.box.left), oy = float(off.y - b.box.top);  // window pixels -> surface pixels
   for (auto& g : b.shapes) {
-    if (!scr) break;
+    RECT mon{};  // each shape samples the display its centre is on
+    ID2D1Bitmap1* scr = CaptureScreenBitmap(dc, {wx + (LONG)((g.l + g.r) / 2), wy + (LONG)((g.t + g.b) / 2)}, &mon);
+    if (!scr) continue;
+    float sx = float(wx - mon.left), sy = float(wy - mon.top);  // window origin in that display's bitmap pixels
     Com<ID2D1Effect> fx, rim;
     D2D1_POINT_2F at;
     D2D1_RECT_F shape = RF(g.l + sx, g.t + sy, g.r + sx, g.b + sy);
@@ -315,9 +315,7 @@ void BackdropSync(Surface* s, int px, int py, int pw, int ph) {
     RenderAll();
     return;
   }
-  RECT cap = CaptureMonitor();
-  POINT mid{px + pw / 2, py + ph / 2};
-  bool off = !IsRectEmpty(&cap) && !PtInRect(&cap, mid);
+  bool off = !CaptureCovers({px + pw / 2, py + ph / 2});  // that display has no captured frame (yet)
   bool changed = b.shapes != s->glass || off != b.offCapture;
   b.offCapture = off;
   if (changed) UpdateShapes(b, s->glass);
@@ -378,6 +376,11 @@ void BackdropFollow(Surface* s) {
   it->second.rc = wr;
   SetWindowPos(it->second.hwnd, s->hwnd, wr.left, wr.top, wr.right - wr.left, wr.bottom - wr.top,
                SWP_NOACTIVATE | SWP_SHOWWINDOW);
+}
+
+bool BackdropLensOn(Surface* s) {
+  auto it = s_bd.find(s);
+  return it != s_bd.end() && it->second.lens && it->second.hwnd && IsWindowVisible(it->second.hwnd);
 }
 
 void BackdropHide(Surface* s) {

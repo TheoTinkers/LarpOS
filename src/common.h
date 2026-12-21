@@ -119,8 +119,13 @@ HICON SysIconLarge(int index);  // system image list icon at up to 256 px, never
 // ---------- Layered surfaces ----------
 struct Surface {
   HWND hwnd = nullptr;
-  float x = 0, y = 0, w = 0, h = 0;  // DIPs, screen space
+  float x = 0, y = 0, w = 0, h = 0;  // DIPs at Sc(), screen space: device pixels = DIPs * Sc()
   bool visible = false;
+  // Scale of the display this surface is on; 0 = the main display's (G.scale, which follows its changes). Surfaces
+  // placed on another display set it to that display's scale before Move(), so they lay out and paint at its DPI.
+  float dpiScale = 0;
+  float Sc() const { return dpiScale > 0 ? dpiScale : G.scale; }
+  bool followDpi = false;  // moved between displays by the user (Finder): WM_DPICHANGED adopts the new display's scale
   virtual ~Surface() {}
   virtual void Paint(D2DRT* rt) = 0;  // local DIPs
   virtual void Layout() {}
@@ -135,6 +140,7 @@ struct Surface {
   // DPI; on mixed-DPI setups the two differ, and only the shell's own scale converts DIPs correctly).
   virtual LRESULT OnTestQuery(WPARAM wp, LPARAM lp) {
     if (wp == 99) return (LRESULT)(int)std::lround(G.scale * 100);
+    if (wp == 98) return (LRESULT)(int)std::lround(Sc() * 100);  // this surface's own scale
     return -1;
   }
   void Create(DWORD exStyle, bool activatable);
@@ -148,6 +154,8 @@ struct Surface {
   bool sysBackdrop = true;
   std::vector<GlassShape> glass;  // filled by Glass() during Render()
   bool capGlass = false;          // this Render() asked the backdrop for captured, lensed glass (capture.cpp)
+  BYTE alpha = 255;               // whole-window opacity Render() hands to UpdateLayeredWindow (Mission Control's fade)
+  bool pinBottom = false;         // stays under every window even when clicked and activated (the desktop)
   void Destroy();                 // window, backdrop and bitmap; only for unwinding a failed CreateShell
  private:
   HDC memdc = nullptr;
@@ -156,6 +164,13 @@ struct Surface {
 };
 void RenderAll();
 void DestroySurfaces();  // every Surface::Destroy(); main.cpp's CreateShell failure path
+// Per-display scale (surface.cpp). The main display always reports G.scale, so it never disagrees with PrimaryDpi().
+float MonitorScale(HMONITOR m);
+float RectScale(const RECT& r);  // display under r (device pixels); an empty r = the main display
+// dpiScale of the surface whose window message is being handled (0 = main display). Popups opened from a click
+// (ShowMenu) take it, so their DIPs line up with the surface that opened them on any display.
+extern float g_inputScale;
+inline float InputScale() { return g_inputScale > 0 ? g_inputScale : G.scale; }
 extern std::vector<Surface*> g_surfaces;
 extern Surface* g_painting;  // surface whose Paint() is running, null in --snapshot/--bench
 bool BackdropAvailable();
@@ -172,10 +187,14 @@ void CaptureStop();
 void CaptureOnFrame();
 void CaptureExclude(Surface* s);        // Surface::Show, before the window appears
 void CaptureExcludeWindow(HWND h);
-bool CaptureUsable(HWND h);             // capture running and h's exclusion has reached it
+bool CaptureUsable(Surface* s);         // its exclusion has reached the capture of the display it is drawn on
+void CaptureDisplaysChanged(bool force = false);  // a display added, removed or moved: capture the new set
+int CaptureDisplaysWithFrames();
+bool BackdropLensOn(Surface* s);        // its backdrop window currently draws lensed (captured) glass
 ID2D1Device* CaptureD2DDevice();
-RECT CaptureMonitor();
-ID2D1Bitmap1* CaptureScreenBitmap(ID2D1DeviceContext* dc);
+bool CaptureCovers(POINT screenPx);     // a captured frame of the display under this point is ready
+// The newest frame of the display under screenPx; *mon = that display's rect (bitmap pixel 0,0 = mon top-left).
+ID2D1Bitmap1* CaptureScreenBitmap(ID2D1DeviceContext* dc, POINT screenPx, RECT* mon);
 unsigned CaptureFrameSeq();             // frames handled so far on the main thread
 void CaptureNoteDraw(double ms);
 void CaptureNoteSkip();
@@ -199,6 +218,7 @@ void CloseMenu();
 bool MenuOpen();
 
 void ShowSpotlight(bool show);
+void ToggleMissionControl();  // Ctrl+Up
 bool SpotlightVisible();
 // Start-menu replacement: opens Spotlight in its Applications view, or closes Spotlight if that view is showing.
 void ToggleSpotlightApps();
@@ -285,11 +305,41 @@ void ToggleNotificationCenter();
 void ShowAbout();
 void OpenFinder(const std::wstring& path = L"");
 // Menu bar commands aimed at LarpOS's own Finder windows; false when h isn't one (Quit closes every Finder window).
-enum class FinderCmd { Close, Minimize, Zoom, Quit, Icons, List, NewFolder, Info, Rename, Trash, Copy, Paste };
+enum class FinderCmd { Close, Minimize, Zoom, Quit, Icons, List, NewFolder, Info, Rename, Trash, Copy, Paste, Columns };
 bool IsFinderWindow(HWND h);
 bool FinderCommand(HWND h, FinderCmd cmd);
 bool FinderGo(HWND h, const std::wstring& key);  // "home", "desktop", "documents", "downloads"
 bool FinderListView(HWND h);
+int FinderViewMode(HWND h);  // 0 icons, 1 list, 2 columns; -1 when h isn't a Finder window
+// Drag and drop (dragdrop.cpp) through OLE, so Finder, the desktop and the Dock trade files with every other app.
+struct DropSpot {
+  std::wstring path;            // folder, drive or program the shell drops into; empty (and no recycle/self) = no drop
+  bool recycle = false;         // the Recycle Bin (Dock Trash)
+  std::function<void()> self;   // LarpOS handles the drop itself (rearranging desktop icons)
+  std::function<void()> dropped;  // after the shell accepted a drop on path
+};
+// Target under the pointer (screen DIPs); src = the LarpOS surface a drag started from, null for other apps.
+using DropResolve = std::function<DropSpot(float sx, float sy, HWND src)>;
+void DropRegister(HWND h, DropResolve resolve, std::function<void()> leave = nullptr);  // live shell only
+void DropRevoke(HWND h);
+DWORD DragFiles(HWND h, const std::vector<std::wstring>& paths);  // modal OLE drag of files from h; the drop effect
+HWND DragSourceWindow();                      // surface a DragFiles drag runs from, else null
+bool DragBeyondThreshold(float dx, float dy); // DIPs moved since the press passed Windows' drag threshold
+// Desktop icons (finder.cpp): the Desktop folders' items on the main display, laid out like macOS from the top right.
+void DeskIconsAttach(Surface* desk);          // CreateShell, once the desktop window exists
+void DeskIconsPaint(D2DRT* rt);               // in the desktop's local DIPs, over the wallpaper
+bool DeskIconsMouse(UINT m, float mx, float my, WPARAM wp);  // false: nothing for the icons (the desktop menu shows)
+void DeskIconsKey(UINT m, WPARAM wp);
+void DeskIconsTimer(UINT_PTR id);
+void DeskIconsActivate(bool active);
+void DeskIconsLayout();                       // the menu bar, Dock or screen size changed
+bool DeskIconsShown();                        // Show Desktop Icons (desktop right-click menu and the Pear menu)
+void SetDeskIconsShown(bool shown);           // saved in HKCU\Software\LarpOS\ShowDesktopIcons
+bool DeskIconsShownPref(int own, int winHideIcons);  // pure, for tests: -1 = registry value missing
+bool IsDesktopSurface(HWND h);                // shell.cpp: LarpOS's wallpaper window on any display
+// Desktop grid (pure, for tests): cell of slot (col counted from the right edge, row from the top) in area.
+RectF DeskCell(RectF area, int col, int row);
+int DeskRowsIn(RectF area);
 void LaunchApp(Icon ic);
 void Launch(const std::wstring& target, const std::wstring& args = L"");
 std::wstring ActiveAppName();

@@ -23,14 +23,16 @@ extern ID2D1DCRenderTarget* g_dcrt;
 static const float MBH = 26.f;  // Tahoe menu bar height (pt)
 float MenuBarHeight() { return MBH; }
 static void ToggleStatusMenu(int kind, float anchorX);  // Wi-Fi (0) / Battery (1) / Bluetooth (2) menus, defined after Control Center
-static bool InAnyBar(float px, float py);               // over any display's menu bar (DIPs)
-static RectF s_popBar{};  // menu bar (DIPs) that opened Control Center or a status menu; empty = the main display's
+static bool InAnyBar(POINT p);                          // over any display's menu bar (device pixels)
+static RectF s_popBar{};  // menu bar (its DIPs) that opened Control Center or a status menu; empty = the main display's
+static float s_popScale = 0;  // that bar's dpiScale: the popups under it lay out in the same DIPs
 static RectF PopBar() { return s_popBar.right > s_popBar.left ? s_popBar : RF(0, 0, G.sw(), MBH); }
-static RectF MonitorDipsAt(float px, float py) {  // the monitor under a DIP point, in DIPs
+static float PopScale() { return s_popBar.right > s_popBar.left ? s_popScale : 0; }
+static RectF MonitorDipsAt(float px, float py, float sc) {  // the monitor under a point, both in DIPs at scale sc
   MONITORINFO mi{sizeof(mi)};
-  POINT p{LONG(std::lround(px * G.scale)), LONG(std::lround(py * G.scale))};
-  if (!GetMonitorInfoW(MonitorFromPoint(p, MONITOR_DEFAULTTONEAREST), &mi) || g_snapshot) return RF(0, 0, G.sw(), G.sh());
-  return RF(mi.rcMonitor.left / G.scale, mi.rcMonitor.top / G.scale, mi.rcMonitor.right / G.scale, mi.rcMonitor.bottom / G.scale);
+  POINT p{LONG(std::lround(px * sc)), LONG(std::lround(py * sc))};
+  if (!GetMonitorInfoW(MonitorFromPoint(p, MONITOR_DEFAULTTONEAREST), &mi) || g_snapshot) return RF(0, 0, G.screenW / sc, G.screenH / sc);
+  return RF(mi.rcMonitor.left / sc, mi.rcMonitor.top / sc, mi.rcMonitor.right / sc, mi.rcMonitor.bottom / sc);
 }
 static void OpenCcDetail(int kind);                     // Control Center's Wi-Fi / Bluetooth row: that menu in Control Center's place
 static void CcWifiInfo(bool* on, std::wstring* network);
@@ -246,15 +248,27 @@ static void EnterFullScreen(HWND h);
 // ---------- Desktop (wallpaper) ----------
 struct Desktop : Surface {
   bool secondary = false;  // another display: G.wallpaper is fitted to the main one, so cover-fit it to this one
+  Desktop() { pinBottom = true; }  // the main one takes focus for its icons, yet stays under every window
   void Paint(D2DRT* rt) override {
-    if (!secondary) { Wallpaper(rt, Origin(), RF(0, 0, w, h)); return; }
+    if (!secondary) { Wallpaper(rt, Origin(), RF(0, 0, w, h)); DeskIconsPaint(rt); return; }
     if (!G.wallpaper) return;
     D2D1_SIZE_F s = G.wallpaper->GetSize();
     if (s.width <= 0 || s.height <= 0) return;
     float k = std::max(w / s.width, h / s.height), dw = s.width * k, dh = s.height * k;
     rt->DrawBitmap(G.wallpaper, RF((w - dw) / 2, (h - dh) / 2, (w + dw) / 2, (h + dh) / 2), 1.f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
   }
-  void OnMouse(UINT m, float mx, float my, WPARAM) override {
+  // The main display's desktop shows the Desktop folder (finder.cpp), which handles its own clicks and keys.
+  void Layout() override { if (!secondary) DeskIconsLayout(); }
+  void OnKey(UINT m, WPARAM wp, LPARAM) override { if (!secondary) DeskIconsKey(m, wp); }
+  void OnTimer(UINT_PTR id) override { if (!secondary) DeskIconsTimer(id); }
+  void OnActivate(bool a) override { if (!secondary) DeskIconsActivate(a); }
+  LRESULT OnTestQuery(WPARAM wp, LPARAM lp) override {
+    extern int DeskIconsCount();
+    if (wp == 40) return secondary ? -1 : DeskIconsCount();  // tests: desktop icons shown on the main display
+    return Surface::OnTestQuery(wp, lp);
+  }
+  void OnMouse(UINT m, float mx, float my, WPARAM wp) override {
+    if (!secondary && DeskIconsMouse(m, mx, my, wp)) return;
     if (m == WM_RBUTTONUP)
       ShowMenu(x + mx, y + my, {
         {L"New Finder Window", L"", [] { OpenFinder(); }},
@@ -268,6 +282,8 @@ struct Desktop : Surface {
   }
 };
 static Desktop s_desktop;
+static bool IsExtraDesktop(HWND h);
+bool IsDesktopSurface(HWND h) { return h && (h == s_desktop.hwnd || IsExtraDesktop(h)); }
 
 // ---------- Menu popup (glass dropdown) ----------
 struct Menu : Surface {
@@ -335,9 +351,9 @@ struct Menu : Surface {
     bool lPress = l && !lWas, rPress = r && !rWas, lRelease = !l && lWas;
     lWas = l; rWas = r;
     POINT p; GetCursorPos(&p);
-    float px = p.x / G.scale, py = p.y / G.scale;
+    float px = p.x / Sc(), py = p.y / Sc();
     bool inMenu = InRect(RF(x + M, y + M, x + w - M, y + h - M), px, py);
-    bool inBar = InAnyBar(px, py);  // the menu bar handles its own clicks (switch, toggle, close)
+    bool inBar = InAnyBar(p);  // the menu bar handles its own clicks (switch, toggle, close)
     bool close = GetAsyncKeyState(VK_ESCAPE) & 0x8000;
     if ((lPress && !inMenu && !inBar) || (rPress && !inMenu)) close = true;
     // Press-drag-release from a title: releasing outside the menu and the bar dismisses, as on macOS.
@@ -371,7 +387,9 @@ void ShowMenu(float mx, float my, std::vector<MenuItem> items, float minW) {
   float hh = s_menu.PAD * 2;
   for (auto& it : s_menu.items) hh += it.separator ? s_menu.SH : s_menu.IH;
   float W2 = wmax + s_menu.M * 2, H2 = hh + s_menu.M * 2;
-  float nx = std::min(mx - s_menu.M, MonitorDipsAt(mx, my).right - W2), ny = my - s_menu.M;
+  // mx/my are DIPs of the surface whose click opened the menu, which may be on a display with another scale.
+  s_menu.dpiScale = g_inputScale;
+  float nx = std::min(mx - s_menu.M, MonitorDipsAt(mx, my, s_menu.Sc()).right - W2), ny = my - s_menu.M;
   s_menu.Move(nx, ny, W2, H2);
   s_menu.lWas = GetAsyncKeyState(VK_LBUTTON) & 0x8000;
   s_menu.rWas = GetAsyncKeyState(VK_RBUTTON) & 0x8000;
@@ -600,7 +618,7 @@ struct MenuBar : Surface {
   LRESULT OnTestQuery(WPARAM wp, LPARAM lp) override {
     if (wp == 100) return s_activeMon && hwnd && MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) != s_activeMon;
     for (auto& hh : hots) if (hh.id == (int)wp) return (LRESULT)((hh.r.left + hh.r.right) / 2);
-    return -1;
+    return Surface::OnTestQuery(wp, lp);
   }
   void OpenMenu(int id, RectF r) {
     open = id; Render();
@@ -620,6 +638,7 @@ struct MenuBar : Surface {
                     {L"Shut Down…", L"", [] { ConfirmPower(false); }},
                     {L"", L"", nullptr, true}, {L"Lock Screen", L"Win+L", [] { LockWorkStation(); }},
                     {L"", L"", nullptr, true},
+                    {L"Show Desktop Icons", L"", [] { SetDeskIconsShown(!DeskIconsShown()); }, false, true, false, [] { return DeskIconsShown(); }},
                     {L"Run on Startup", L"", [] { if (!SetRunAtStartup(!RunAtStartup())) MessageBeep(MB_ICONWARNING); },
                      false, true, false, [] { return RunAtStartup(); }},
                     {L"Quit LarpOS", L"", [] { PostQuitMessage(0); }}};
@@ -655,8 +674,9 @@ struct MenuBar : Surface {
                    {L"Select All", L"Ctrl+A", [] { ToApp([] { SendKeys({VK_CONTROL, 'A'}); }); }, false, has}};
         break;
       case 4:
-        if (finder) it = {{L"as Icons", L"Ctrl+1", fcmd(FinderCmd::Icons), false, true, !FinderListView(tgt)},
-                          {L"as List", L"Ctrl+2", fcmd(FinderCmd::List), false, true, FinderListView(tgt)}, {L"", L"", nullptr, true}};
+        if (finder) it = {{L"as Icons", L"Ctrl+1", fcmd(FinderCmd::Icons), false, true, FinderViewMode(tgt) == 0},
+                          {L"as List", L"Ctrl+2", fcmd(FinderCmd::List), false, true, FinderViewMode(tgt) == 1},
+                          {L"as Columns", L"Ctrl+3", fcmd(FinderCmd::Columns), false, true, FinderViewMode(tgt) == 2}, {L"", L"", nullptr, true}};
         it.push_back({T.dark ? L"Light Appearance" : L"Dark Appearance", L"", [] { ApplyTheme(!T.dark); RegenerateWallpaper(); RenderAll(); }});
         if (!finder) it.push_back({AppFullScreen(s_lastApp) ? L"Exit Full Screen" : L"Enter Full Screen", L"F11", [] {
                                      if (!SetAppFullScreen(s_lastApp, false)) EnterFullScreen(s_lastApp);
@@ -700,7 +720,7 @@ struct MenuBar : Surface {
       if (hh < 0) return;
     }
     RectF r{}; for (auto& q : hots) if (q.id == hh) r = q.r;
-    if (hh >= 20) s_popBar = RF(x, y, x + w, y + h);  // Control Center and status menus open under this bar
+    if (hh >= 20) { s_popBar = RF(x, y, x + w, y + h); s_popScale = dpiScale; }  // Control Center and status menus open under this bar
     if (hh < 20) { if (open == hh && MenuOpen()) { CloseMenu(); open = -1; Render(); } else OpenMenu(hh, r); }
     else if (hh == 20) ToggleNotificationCenter();
     else if (hh == 21) ToggleControlCenter();
@@ -846,8 +866,10 @@ static void BringWindowForward(HWND h) {
   if (fgT && fgT != me && AttachThreadInput(me, fgT, TRUE)) { SetForegroundWindow(t); AttachThreadInput(me, fgT, FALSE); }
 }
 static int DockTileUnderCursor();  // defined after Dock
+static void CloseMissionControlNow();  // defined after Dock
 static float DockPillTop();        // screen DIPs
 static void DockSpan(float* l, float* r);  // left and right of the Dock's display, screen DIPs
+static float DockDpiScale();               // the Dock's dpiScale; its previews share its display and DIPs
 
 struct WindowPreview : Surface {
   struct Card { HWND h = nullptr; std::wstring title; HTHUMBNAIL th = nullptr; RectF img{}; bool thumb = false; };
@@ -909,6 +931,7 @@ struct WindowPreview : Surface {
     cards = std::move(next);
     for (auto& c : cards) { wchar_t t[256] = L""; GetWindowTextW(c.h, t, 256); c.title = t; }
     cw = CW;
+    dpiScale = DockDpiScale();
     float dl, dr;  // the Dock's display, which may be the HP
     DockSpan(&dl, &dr);
     float maxW = dr - dl - 24;
@@ -943,7 +966,7 @@ struct WindowPreview : Surface {
     // stand-in, and leftover Store frames are tiny: those cards say "No preview".
     DWORD aff = WDA_NONE;
     if (sw < 48 || sh < 48 || (GetWindowDisplayAffinity(c.h, &aff) && aff != WDA_NONE)) return;
-    float k = std::min({(a.right - a.left) * G.scale / sw, (a.bottom - a.top) * G.scale / sh, 1.f}) / G.scale;
+    float k = std::min({(a.right - a.left) * Sc() / sw, (a.bottom - a.top) * Sc() / sh, 1.f}) / Sc();
     float iw = sw * k, ih = sh * k, cx = (a.left + a.right) / 2, cy = (a.top + a.bottom) / 2;
     c.img = RF(cx - iw / 2, cy - ih / 2, cx + iw / 2, cy + ih / 2);
     c.thumb = true;
@@ -955,7 +978,7 @@ struct WindowPreview : Surface {
   void PlaceThumbs() {
     if (!host || !visible) return;
     RectF p = Panel();
-    float sc = G.scale;
+    float sc = Sc();
     auto px = [sc](float v) { return (int)std::lround(v * sc); };
     SetWindowPos(host, HWND_TOPMOST, px(x + p.left), px(y + p.top), px(p.right - p.left), px(p.bottom - p.top),
                  SWP_NOACTIVATE | SWP_SHOWWINDOW);
@@ -1044,7 +1067,7 @@ struct WindowPreview : Surface {
   void OnTimer(UINT_PTR id) override {
     if (id != 1) return;
     POINT pt; GetCursorPos(&pt);
-    float sx = pt.x / G.scale, sy = pt.y / G.scale;
+    float sx = pt.x / Sc(), sy = pt.y / Sc();
     RectF p = Panel();
     float l = x + p.left, t = y + p.top, r = x + p.right, b = y + p.bottom;
     bool inPanel = sx >= l - 6 && sx <= r + 6 && sy >= t - 6 && sy <= b + 6;
@@ -1226,6 +1249,33 @@ struct Dock : Surface {
       }
     }
   }
+  // Files dragged onto the Dock (dragdrop.cpp): an app opens them, the Trash recycles them, as on macOS.
+  static std::wstring DropExe(const Tile& t) {
+    std::wstring exe = t.exe;
+    if (exe.empty() && t.builtin > 0) {
+      if (t.running) if (HWND w = FindAppWindow(t.builtin, L"")) exe = ExeOf(w);
+      const wchar_t* tg = s_apps[t.builtin].target;
+      wchar_t found[MAX_PATH];
+      if (exe.empty() && Lower(tg).ends_with(L".exe") && SearchPathW(nullptr, tg, nullptr, MAX_PATH, found, nullptr)) exe = found;
+    }
+    // Store apps can't be started from their exe under WindowsApps; Finder's tile is File Explorer itself.
+    if (t.builtin == 0 || Lower(exe).find(L"\\windowsapps\\") != std::wstring::npos) return L"";
+    return exe;
+  }
+  DropSpot DropAt(float sx, float sy) {
+    float lx = sx - x, ly = sy - y;
+    bool inPill = lx >= pillL && lx <= pillR && ly >= h - 6 - BASE - PAD * 2 - 30;
+    float mx = inPill ? lx : -1;
+    int nh = inPill ? HitIcon(lx, ly) : -1;
+    if (mx != mouseX || nh != hot) { mouseX = mx; hot = nh; Render(); }  // magnify and name the icon under the files
+    if (nh < 0) return {};
+    if (tiles[nh].kind == TrashTile) return {L"", true};
+    return {DropExe(tiles[nh])};
+  }
+  void InitDrop() {
+    DropRegister(hwnd, [this](float sx, float sy, HWND) { return DropAt(sx, sy); },
+                 [this] { if (mouseX >= 0 || hot >= 0) { mouseX = -1; hot = -1; Render(); } });
+  }
   int HitIcon(float mx, float my) {
     if (my < h - 6 - BASE * MAG - PAD * 2) return -1;
     for (size_t i = 0; i < slots.size(); i++)
@@ -1335,7 +1385,7 @@ struct Dock : Surface {
       previewMute = nh;  // as on the taskbar: no preview again until the pointer leaves this icon
     }
     if (m == WM_LBUTTONDOWN) { downFg = GetForegroundWindow(); downTile = nh; }
-    if (m == WM_LBUTTONUP && nh >= 0) Open(tiles[nh], nh);
+    if (m == WM_LBUTTONUP && nh >= 0) { CloseMissionControlNow(); Open(tiles[nh], nh); }  // as on macOS, a Dock click leaves Mission Control
     if (m == WM_RBUTTONUP && nh >= 0 && tiles[nh].kind == AppTile) {
       Tile t = tiles[nh];
       std::vector<MenuItem> items;
@@ -1371,7 +1421,8 @@ struct Dock : Surface {
   // bit 13 running, bits 16-31 centre x in DIPs within the Dock window with no magnification. tests\live.cpp
   // posts these back as input, and Windows auto-converts posted input to the window's DPI space, so DIPs (not
   // physical px) are the right unit here.
-  LRESULT OnTestQuery(WPARAM wp, LPARAM) override {
+  LRESULT OnTestQuery(WPARAM wp, LPARAM lp) override {
+    if (wp == 98 || wp == 99) return Surface::OnTestQuery(wp, lp);  // scales
     if (wp >= tiles.size()) return -1;
     float saved = mouseX; mouseX = -1; Compute();
     float cx = slots[wp].cx;
@@ -1395,10 +1446,11 @@ static Dock s_dock;
 static int DockTileUnderCursor() {
   if (!s_dock.visible) return -1;
   POINT p; GetCursorPos(&p);
-  float mx = p.x / G.scale - s_dock.x, my = p.y / G.scale - s_dock.y;
+  float mx = p.x / s_dock.Sc() - s_dock.x, my = p.y / s_dock.Sc() - s_dock.y;
   if (mx < s_dock.pillL || mx > s_dock.pillR || my > s_dock.h) return -1;
   return s_dock.HitIcon(mx, my);
 }
+static float DockDpiScale() { return s_dock.dpiScale; }
 static float DockPillTop() { return s_dock.y + s_dock.h - 6 - s_dock.BASE - s_dock.PAD * 2; }
 static void DockSpan(float* l, float* r) {
   if (s_dock.w > 0) { *l = s_dock.x; *r = s_dock.x + s_dock.w; } else { *l = 0; *r = G.sw(); }
@@ -1420,10 +1472,341 @@ bool DockIconRectFor(HWND h, RECT* r) {
   if (at < 0) at = trash >= 0 ? trash : (int)d.tiles.size() - 1;
   float s = d.BASE, ins = s * 0.06f, cx = d.x + d.slots[at].cx, bottom = d.y + d.h - 6 - d.PAD - 1;
   d.mouseX = saved; d.Compute();
-  auto px = [](float v) { return (LONG)std::lround(v * G.scale); };
+  float sc = d.Sc();
+  auto px = [sc](float v) { return (LONG)std::lround(v * sc); };
   *r = {px(cx - s / 2 + ins), px(bottom - s + ins), px(cx + s / 2 - ins), px(bottom - ins)};
   return true;
 }
+
+// ---------- Mission Control ----------
+// Ctrl+Up (macOS's shortcut) or "Mission Control" in Spotlight: every window on the pointer's display flies out of its
+// place into a non-overlapping layout over the wallpaper. Click a window to bring it forward; click the wallpaper, press
+// Esc or Ctrl+Up again to put everything back. Minimized windows stay in the Dock, as on macOS.
+
+// One scale for every window (so their relative sizes stay readable), as large as fits; rows keep the windows' top-to-
+// bottom order and each row their left-to-right order. Returns the slots in the order of wins.
+std::vector<RECT> McLayout(const std::vector<RECT>& wins, RECT area, int gap, float maxScale) {
+  int n = (int)wins.size();
+  std::vector<RECT> out(n);
+  if (!n) return out;
+  float W = float(area.right - area.left), H = float(area.bottom - area.top);
+  auto cy = [&](int i) { return (wins[i].top + wins[i].bottom) / 2.f; };
+  auto cx = [&](int i) { return (wins[i].left + wins[i].right) / 2.f; };
+  std::vector<int> byY(n);
+  for (int i = 0; i < n; i++) byY[i] = i;
+  std::stable_sort(byY.begin(), byY.end(), [&](int a, int b) { return cy(a) < cy(b); });
+  float bestS = -1;
+  std::vector<std::vector<int>> best;
+  for (int rows = 1; rows <= n; rows++) {
+    int per = (n + rows - 1) / rows;
+    if ((n + per - 1) / per != rows) continue;  // same split as a smaller row count
+    std::vector<std::vector<int>> rs;
+    for (int k = 0; k < n; k += per) {
+      std::vector<int> r(byY.begin() + k, byY.begin() + std::min(n, k + per));
+      std::stable_sort(r.begin(), r.end(), [&](int a, int b) { return cx(a) < cx(b); });
+      rs.push_back(r);
+    }
+    float s = maxScale, sumH = 0;
+    for (auto& r : rs) {
+      float sumW = 0, mh = 0;
+      for (int i : r) { sumW += float(wins[i].right - wins[i].left); mh = std::max(mh, float(wins[i].bottom - wins[i].top)); }
+      if (sumW > 0) s = std::min(s, (W - gap * (r.size() - 1.f)) / sumW);
+      sumH += mh;
+    }
+    if (sumH > 0) s = std::min(s, (H - gap * (rs.size() - 1.f)) / sumH);
+    if (s > bestS * 1.02f) { bestS = s; best = rs; }  // a clearly bigger picture is worth another row
+  }
+  float s = std::max(bestS, 0.01f), total = gap * (best.size() - 1.f);
+  for (auto& r : best) { float mh = 0; for (int i : r) mh = std::max(mh, float(wins[i].bottom - wins[i].top)); total += mh * s; }
+  float y = area.top + (H - total) / 2;
+  for (auto& r : best) {
+    float mh = 0, rw = gap * (r.size() - 1.f);
+    for (int i : r) { mh = std::max(mh, float(wins[i].bottom - wins[i].top) * s); rw += float(wins[i].right - wins[i].left) * s; }
+    float x = area.left + (W - rw) / 2;
+    for (int i : r) {
+      float ww = float(wins[i].right - wins[i].left) * s, hh = float(wins[i].bottom - wins[i].top) * s;
+      float t = y + (mh - hh) / 2;
+      out[i] = {std::lround(x), std::lround(t), std::lround(x + ww), std::lround(t + hh)};
+      x += ww + gap;
+    }
+    y += mh + gap;
+  }
+  return out;
+}
+// The windows Mission Control shows: the taskbar's, plus LarpOS's own Finder and About windows.
+static bool McWindow(HWND h) {
+  if (IsIconic(h)) return false;
+  if (PreviewableWindow(h)) return true;
+  DWORD pid = 0; GetWindowThreadProcessId(h, &pid);
+  if (pid != GetCurrentProcessId() || !IsWindowVisible(h) || GetWindow(h, GW_OWNER)) return false;
+  wchar_t cls[32] = L""; GetClassNameW(h, cls, 32);
+  LONG ex = GetWindowLongW(h, GWL_EXSTYLE);
+  return !wcscmp(cls, L"LarpOSSurface") && !(ex & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)) && GetWindowTextLengthW(h) > 0;
+}
+static auto& s_mcIcons = *new std::map<std::wstring, HBITMAP>;  // app icons by exe, kept between openings
+
+struct MissionControl : Surface {
+  struct Card { HWND h = nullptr; std::wstring title, exe; HTHUMBNAIL th = nullptr; RECT src{}, from{}, to{}; };  // from/to: px in the display
+  std::vector<Card> cards;
+  HWND host = nullptr;  // DWM draws the thumbnails into this click-through window above the wallpaper
+  RECT mon{};
+  int hot = -1, pick = -1;
+  bool closing = false, demo = false;
+  float prog = 0, from = 0;  // 0 = windows in place, 1 = laid out
+  ULONGLONG t0 = 0;
+  static constexpr float kOpenMs = 280, kCloseMs = 230;
+  static constexpr float LBL = 40;  // room under each window for its app icon and, when pointed at, its title (DIPs)
+  void Init() {
+    Create(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, true);  // takes the keyboard (Esc, arrows) but stays out of Alt+Tab
+    if (!hwnd) return;
+    sysBackdrop = false;
+    WNDCLASSEXW wc{sizeof(wc)};
+    wc.lpfnWndProc = [](HWND h, UINT m, WPARAM wp, LPARAM lp) -> LRESULT {
+      if (m == WM_NCHITTEST) return HTTRANSPARENT;
+      if (m == WM_MOUSEACTIVATE) return MA_NOACTIVATE;
+      return DefWindowProcW(h, m, wp, lp);
+    };
+    wc.hInstance = g_inst;
+    wc.lpszClassName = L"LarpOSThumbHost";
+    RegisterClassExW(&wc);  // already registered by the Dock's window previews: fine
+    // Owned by the wallpaper window, so activating that (focus, a click) can never raise it over the thumbnails.
+    host = CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST, L"LarpOSThumbHost", L"",
+                           WS_POPUP, 0, 0, 1, 1, hwnd, nullptr, g_inst, nullptr);
+  }
+  void SetAlpha(float a) {
+    alpha = (BYTE)std::clamp(std::lround(a * 255), 0L, 255L);
+    if (!hwnd || !visible) return;
+    BLENDFUNCTION bf{AC_SRC_OVER, 0, alpha, AC_SRC_ALPHA};
+    UpdateLayeredWindow(hwnd, nullptr, nullptr, nullptr, nullptr, nullptr, 0, &bf, ULW_ALPHA);
+  }
+  RectF Dip(const RECT& r) const { float s = Sc(); return RF(r.left / s, r.top / s, r.right / s, r.bottom / s); }
+  RECT AreaPx() const {
+    float s = Sc();
+    LONG W = mon.right - mon.left, H = mon.bottom - mon.top;
+    LONG bottom = H - LONG(48 * s);
+    float dockTop = DockPillTop() * s_dock.Sc() - mon.top;  // the Dock stays up, as on macOS; keep the windows clear of it
+    if (s_dock.visible && dockTop > 0 && dockTop < H) bottom = std::min(bottom, LONG(dockTop - 16 * s));
+    return {LONG(48 * s), LONG((MBH + 28) * s), W - LONG(48 * s), bottom - LONG(LBL * s)};
+  }
+  void Gather(HMONITOR hm) {
+    struct Ctx { HMONITOR m; std::vector<HWND> v; } c{hm, {}};
+    EnumWindows([](HWND h, LPARAM lp) -> BOOL {
+      auto* c = (Ctx*)lp;
+      if (h != GetAncestor(h, GA_ROOT) || !McWindow(h)) return TRUE;
+      if (MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST) == c->m) c->v.push_back(h);
+      return TRUE;
+    }, (LPARAM)&c);
+    std::reverse(c.v.begin(), c.v.end());  // bottom of the Z-order first: DWM draws later thumbnails on top
+    for (HWND h : c.v) {
+      if (h == hwnd) continue;
+      Card cd; cd.h = h;
+      RECT wr{}, fr{};
+      GetWindowRect(h, &wr);
+      if (FAILED(DwmGetWindowAttribute(h, DWMWA_EXTENDED_FRAME_BOUNDS, &fr, sizeof(fr)))) fr = wr;
+      if (FAILED(DwmRegisterThumbnail(host, h, &cd.th))) continue;
+      SIZE sz{};
+      DwmQueryThumbnailSourceSize(cd.th, &sz);
+      // The visible frame, without the invisible resize borders, in the thumbnail's source pixels.
+      cd.src = {std::max(0L, fr.left - wr.left), std::max(0L, fr.top - wr.top), std::min(sz.cx, fr.right - wr.left), std::min(sz.cy, fr.bottom - wr.top)};
+      if (cd.src.right - cd.src.left < 16 || cd.src.bottom - cd.src.top < 16) { DwmUnregisterThumbnail(cd.th); continue; }
+      cd.from = {fr.left - mon.left, fr.top - mon.top, fr.left - mon.left + (cd.src.right - cd.src.left), fr.top - mon.top + (cd.src.bottom - cd.src.top)};
+      wchar_t t[256] = L""; GetWindowTextW(h, t, 256); cd.title = t;
+      cd.exe = AppExeOf(h);
+      if (!cd.exe.empty() && !s_mcIcons.count(cd.exe)) s_mcIcons[cd.exe] = ShellIconHb(cd.exe, (int)std::ceil(28 * G.scale));
+      cards.push_back(cd);
+    }
+  }
+  void Arrange() {
+    std::vector<RECT> r;
+    for (auto& c : cards) r.push_back(c.from);
+    std::vector<RECT> to = McLayout(r, AreaPx(), (int)std::lround(LBL * Sc()), 0.8f);
+    for (size_t i = 0; i < cards.size(); i++) cards[i].to = to[i];
+  }
+  void Open() {
+    if (!hwnd || !host || visible) return;
+    POINT pt; GetCursorPos(&pt);
+    HMONITOR hm = MonitorFromPoint(pt, MONITOR_DEFAULTTOPRIMARY);
+    MONITORINFO mi{sizeof(mi)};
+    if (!GetMonitorInfoW(hm, &mi)) return;
+    mon = mi.rcMonitor;
+    dpiScale = (mi.dwFlags & MONITORINFOF_PRIMARY) ? 0 : MonitorScale(hm);  // lay out at the pointer display's scale
+    CloseMenu(); CloseStatusMenu(); s_preview.Close();
+    if (SpotlightVisible()) ShowSpotlight(false);
+    CloseNotificationCenter();
+    cards.clear(); hot = pick = -1; closing = false; demo = false;
+    Gather(hm);
+    Arrange();
+    float s = Sc();
+    alpha = 0;
+    Move(mon.left / s, mon.top / s, (mon.right - mon.left) / s, (mon.bottom - mon.top) / s);
+    Show(true);
+    if (!SetForegroundWindow(hwnd)) {
+      DWORD fgT = GetWindowThreadProcessId(GetForegroundWindow(), nullptr), me = GetCurrentThreadId();
+      if (fgT && fgT != me && AttachThreadInput(me, fgT, TRUE)) { SetForegroundWindow(hwnd); AttachThreadInput(me, fgT, FALSE); }
+    }
+    SetFocus(hwnd);
+    // Stacking after activation (which raises this window): wallpaper, then the thumbnails, then the Dock on top.
+    SetWindowPos(host, HWND_TOPMOST, mon.left, mon.top, mon.right - mon.left, mon.bottom - mon.top, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    if (s_dock.visible) SetWindowPos(s_dock.hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    from = 0; prog = 0; t0 = GetTickCount64();
+    Apply(0);
+    SetTimer(hwnd, 1, 8, nullptr);
+  }
+  static float Ease(float p) { return 1 - (1 - p) * (1 - p) * (1 - p); }
+  void Apply(float p) {
+    prog = p;
+    float e = Ease(p);
+    SetAlpha(e);
+    for (auto& c : cards) {
+      if (!c.th) continue;
+      DWM_THUMBNAIL_PROPERTIES tp{};
+      tp.dwFlags = DWM_TNP_RECTDESTINATION | DWM_TNP_RECTSOURCE | DWM_TNP_VISIBLE | DWM_TNP_OPACITY | DWM_TNP_SOURCECLIENTAREAONLY;
+      auto lerp = [e](LONG a, LONG b) { return (LONG)std::lround(a + (b - a) * e); };
+      tp.rcDestination = {lerp(c.from.left, c.to.left), lerp(c.from.top, c.to.top), lerp(c.from.right, c.to.right), lerp(c.from.bottom, c.to.bottom)};
+      tp.rcSource = c.src; tp.fVisible = TRUE; tp.opacity = 255; tp.fSourceClientAreaOnly = FALSE;
+      DwmUpdateThumbnailProperties(c.th, &tp);
+    }
+  }
+  void Dismiss(int i) {
+    if (!visible || closing) return;
+    closing = true; pick = i; hot = -1;
+    from = prog; t0 = GetTickCount64();
+    Render();  // drop the hover ring and title before the windows fly back
+    if (pick >= 0 && pick < (int)cards.size()) {
+      Card& c = cards[pick];
+      // Re-registered last, so it flies back above the others while the real window comes forward underneath.
+      if (c.th) { DwmUnregisterThumbnail(c.th); c.th = nullptr; DwmRegisterThumbnail(host, c.h, &c.th); }
+      BringWindowForward(c.h);
+    }
+    if (s_dock.visible) SetWindowPos(s_dock.hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);  // a click raised this window
+    Apply(prog);
+    SetTimer(hwnd, 1, 8, nullptr);
+  }
+  void Finish() {
+    if (hwnd) KillTimer(hwnd, 1);
+    for (auto& c : cards) if (c.th) DwmUnregisterThumbnail(c.th);
+    cards.clear(); hot = pick = -1; closing = false;
+    if (host) ShowWindow(host, SW_HIDE);
+    if (visible) Show(false);
+    alpha = 255;
+  }
+  void OnTimer(UINT_PTR id) override {
+    if (id != 1) return;
+    float el = float(GetTickCount64() - t0);
+    if (!closing) {
+      float p = std::min(1.f, el / kOpenMs);
+      Apply(p);
+      if (p >= 1) KillTimer(hwnd, 1);
+    } else {
+      float p = std::max(0.f, from - el / kCloseMs);
+      Apply(p);
+      if (p <= 0) Finish();
+    }
+  }
+  int HitCard(float mx, float my) const {
+    for (int i = (int)cards.size() - 1; i >= 0; i--) {
+      RectF r = Dip(cards[i].to);
+      if (mx >= r.left - 6 && mx <= r.right + 6 && my >= r.top - 6 && my <= r.bottom + LBL - 6) return i;
+    }
+    return -1;
+  }
+  void OnMouse(UINT m, float mx, float my, WPARAM) override {
+    if (closing) return;
+    int nh = m == WM_MOUSELEAVE ? -1 : HitCard(mx, my);
+    if (nh != hot) { hot = nh; Render(); }
+    if (m == WM_LBUTTONUP) Dismiss(nh);
+  }
+  void OnKey(UINT m, WPARAM wp, LPARAM) override {
+    if (m != WM_KEYDOWN || closing) return;
+    if (wp == VK_ESCAPE) { Dismiss(-1); return; }
+    if (wp == VK_RETURN || wp == VK_SPACE) { Dismiss(hot); return; }
+    if (wp != VK_LEFT && wp != VK_RIGHT && wp != VK_UP && wp != VK_DOWN) return;
+    if (cards.empty()) return;
+    if (hot < 0) { hot = 0; Render(); return; }
+    // The nearest window in the arrow's direction, by centre.
+    RectF a = Dip(cards[hot].to);
+    float ax = (a.left + a.right) / 2, ay = (a.top + a.bottom) / 2, bestD = 1e9f;
+    int best = hot;
+    for (int i = 0; i < (int)cards.size(); i++) {
+      if (i == hot) continue;
+      RectF b = Dip(cards[i].to);
+      float dx = (b.left + b.right) / 2 - ax, dy = (b.top + b.bottom) / 2 - ay;
+      bool ok = wp == VK_LEFT ? dx < -1 : wp == VK_RIGHT ? dx > 1 : wp == VK_UP ? dy < -1 : dy > 1;
+      float along = (wp == VK_LEFT || wp == VK_RIGHT) ? std::fabs(dx) : std::fabs(dy);
+      float across = (wp == VK_LEFT || wp == VK_RIGHT) ? std::fabs(dy) : std::fabs(dx);
+      float d = along + across * 2;
+      if (ok && d < bestD) { bestD = d; best = i; }
+    }
+    if (best != hot) { hot = best; Render(); }
+  }
+  void OnActivate(bool active) override { if (!active && visible && !closing) Dismiss(-1); }  // Alt+Tab, Win key
+  // tests: wp 1 = windows shown, 2 = 1 when the thumbnails sit above the wallpaper window and the Dock above both.
+  LRESULT OnTestQuery(WPARAM wp, LPARAM lp) override {
+    if (wp == 1) return (LRESULT)cards.size();
+    if (wp == 2) {
+      int me = -1, th = -1, dk = -1, i = 0;
+      for (HWND h = GetTopWindow(nullptr); h; h = GetWindow(h, GW_HWNDNEXT), i++) {
+        if (h == hwnd) me = i; else if (h == host) th = i; else if (h == s_dock.hwnd) dk = i;
+      }
+      return me >= 0 && th >= 0 && th < me && (!s_dock.visible || dk < th);
+    }
+    return Surface::OnTestQuery(wp, lp);
+  }
+  void Demo() {  // --snapshot: stand-in windows (no DWM there)
+    demo = true; cards.clear(); hot = 1;
+    mon = {0, 0, G.screenW, G.screenH};
+    float s = G.scale;
+    struct D { const wchar_t* t; float l, tp, w, h; } d[] = {
+        {L"Finder \u2013 Documents", 180, 120, 900, 560}, {L"LarpOS \u2013 GitHub", 520, 200, 1100, 700},
+        {L"Notes", 1250, 90, 420, 520}, {L"Terminal", 120, 560, 640, 400}, {L"Mail \u2013 Inbox", 900, 420, 820, 560}};
+    for (auto& x : d) {
+      Card c; c.title = x.t;
+      c.from = {LONG(x.l * s), LONG(x.tp * s), LONG((x.l + x.w) * s), LONG((x.tp + x.h) * s)};
+      cards.push_back(c);
+    }
+    Arrange();
+    Move(0, 0, G.sw(), G.sh());
+  }
+  void Paint(D2DRT* rt) override {
+    RectF all = RF(0, 0, w, h);
+    Wallpaper(rt, Origin(), all);
+    rt->FillRectangle(all, Brush(rt, D2D1::ColorF(0, 0, 0, T.dark ? 0.28f : 0.16f)));
+    for (int i = 0; i < (int)cards.size(); i++) {
+      const Card& c = cards[i];
+      RectF r = Dip(c.to);
+      if (demo) {
+        Shadow(rt, r, 10, 14, 0.30f, 6);
+        FillRound(rt, r, 10, T.dark ? RGBAf(0x2B2B2E) : RGBAf(0xFFFFFF));
+        FillRound(rt, RF(r.left, r.top, r.right, r.top + 26), 10, T.dark ? RGBAf(0x333336) : RGBAf(0xF2F2F5));
+        for (int k = 0; k < 3; k++)
+          rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(r.left + 14 + k * 12.f, r.top + 13), 4, 4), Brush(rt, RGBAf(k == 0 ? 0xFF5F57 : k == 1 ? 0xFEBC2E : 0x28C840)));
+        for (int k = 0; k < 5; k++)
+          FillRound(rt, RF(r.left + 16, r.top + 44 + k * 22.f, r.right - 16 - (k % 3) * 40.f, r.top + 52 + k * 22.f), 3, T.dark ? D2D1::ColorF(1, 1, 1, 0.12f) : D2D1::ColorF(0, 0, 0, 0.08f));
+      }
+      if (i == hot) StrokeRound(rt, RF(r.left - 4, r.top - 4, r.right + 4, r.bottom + 4), 12, T.accent, 3.5f);
+      // App icon under the window; pointed at, a glass label with the window's title.
+      Com<ID2D1Bitmap> ic;
+      auto it = s_mcIcons.find(c.exe);
+      if (it != s_mcIcons.end() && it->second) ic.p = HBitmapBitmap(rt, it->second);
+      float cxm = (r.left + r.right) / 2, top = r.bottom + 8, isz = 24;
+      if (i == hot) {
+        std::wstring t = c.title;
+        float tw = std::min(TextWidth(t, 13, W::Medium), std::max(60.f, (r.right - r.left) + 80) - 44);
+        float pw = tw + (ic ? isz + 26 : 24);
+        RectF pill = RF(cxm - pw / 2, top - 2, cxm + pw / 2, top + isz + 6);
+        FillRound(rt, pill, (pill.bottom - pill.top) / 2, T.dark ? D2D1::ColorF(0.12f, 0.12f, 0.13f, 0.82f) : D2D1::ColorF(1, 1, 1, 0.88f));
+        float tx = pill.left + 12;
+        if (ic) { rt->DrawBitmap(ic, RF(tx, top + 1, tx + isz, top + 1 + isz)); tx += isz + 6; }
+        Text(rt, t, RF(tx, pill.top, pill.right - 10, pill.bottom), 13, T.text, W::Medium);
+      } else if (ic) {
+        rt->DrawBitmap(ic, RF(cxm - isz / 2, top, cxm + isz / 2, top + isz));
+      }
+    }
+  }
+};
+static MissionControl s_mc;
+void ToggleMissionControl() { if (s_mc.visible) s_mc.Dismiss(-1); else s_mc.Open(); }
+static void CloseMissionControlNow() { if (s_mc.visible) s_mc.Finish(); }
 
 // ---------- Spotlight ----------
 // app = shows in the Applications view (the Start-menu replacement); commands like Toggle Dark Mode are search-only.
@@ -1574,6 +1957,7 @@ static void BuildIndex() {
   for (auto& a : s_apps) { Icon ic = a.icon; s_index.push_back({a.name, L"", ic, true, [ic] { LaunchApp(ic); }, ic != Icon::Apps}); }
   s_index.push_back({L"Control Center", L"", Icon::Settings, true, [] { ToggleControlCenter(); }, false});
   s_index.push_back({L"About This PC", L"", Icon::Emblem, true, [] { ShowAbout(); }, false});
+  s_index.push_back({L"Mission Control", L"", Icon::Apps, true, [] { ToggleMissionControl(); }, false});
   s_index.push_back({L"Toggle Dark Mode", L"", Icon::Settings, true, [] { ApplyTheme(!T.dark); RegenerateWallpaper(); RenderAll(); }, false});
   if (!IndexAppsFolder())
   for (int csidl : {CSIDL_COMMON_PROGRAMS, CSIDL_PROGRAMS}) {
@@ -2042,7 +2426,8 @@ struct Spotlight : Surface {
         s_ghost.icon = e->icon;
         Render();
       }
-      if (dragging) { s_ghost.At(x + mx, y + my); s_dock.DragHover(x + mx, y + my); return; }
+      // The Dock may be on a display with another scale: hand it the point in its own DIPs.
+      if (dragging) { float k = Sc() / s_dock.Sc(); s_ghost.At(x + mx, y + my); s_dock.DragHover((x + mx) * k, (y + my) * k); return; }
     }
     if (m == WM_MOUSEMOVE) {
       // Only a real pointer move changes the selection, so scrolling under a resting pointer keeps the keyboard's pick.
@@ -2053,7 +2438,8 @@ struct Spotlight : Surface {
     if (m == WM_LBUTTONUP) {
       int p = press; bool dragged = dragging;
       if (dragged) {
-        bool over = s_dock.DragHover(x + mx, y + my);
+        float k = Sc() / s_dock.Sc();
+        bool over = s_dock.DragHover((x + mx) * k, (y + my) * k);
         s_ghost.Show(false);
         int at = s_dock.DragEnd();
         dragging = false;
@@ -2399,7 +2785,7 @@ struct ControlCenter : Surface {
     if (dirty) Render();
     if (GetAsyncKeyState(VK_LBUTTON) & 0x8000 || GetAsyncKeyState(VK_ESCAPE) & 0x8000) {
       POINT p; GetCursorPos(&p);
-      float px = p.x / G.scale, py = p.y / G.scale;
+      float px = p.x / Sc(), py = p.y / Sc();
       RectF b = PopBar();
       bool onBarIcon = InRect(RF(b.right - 260, b.top, b.right, b.top + MBH), px, py);
       if (!onBarIcon && !InRect(RF(x + M, y + M, x + w - M, y + h - M), px, py)) { Show(false); KillTimer(hwnd, 1); }
@@ -2413,6 +2799,7 @@ void ToggleControlCenter() {
   CloseNotificationCenter();
   float W2 = s_cc.CW + s_cc.M * 2;
   RectF b = PopBar();
+  s_cc.dpiScale = PopScale();
   s_cc.Move(b.right - W2 + s_cc.M - 8, b.top + MBH + 6 - s_cc.M, W2, s_cc.H());
   BrightnessRefresh();
   BluetoothRefresh();
@@ -2632,7 +3019,7 @@ struct StatusMenu : Surface {
     Build();
     Move(x, y, MW + M * 2, ContentH() + M * 2);
     POINT p; GetCursorPos(&p);
-    hot = HitItem(p.x / G.scale - x, p.y / G.scale - y);
+    hot = HitItem(p.x / Sc() - x, p.y / Sc() - y);
     Render();
   }
   void Switch(D2DRT* rt, float cx, float cy, bool on) {
@@ -2819,8 +3206,8 @@ struct StatusMenu : Surface {
     bool lPress = l && !lWas, rPress = r && !rWas;
     lWas = l; rWas = r;
     POINT p; GetCursorPos(&p);
-    float px = p.x / G.scale, py = p.y / G.scale;
-    bool inPanel = InRect(RF(x + M, y + M, x + w - M, y + h - M), px, py), inBar = InAnyBar(px, py);
+    float px = p.x / Sc(), py = p.y / Sc();
+    bool inPanel = InRect(RF(x + M, y + M, x + w - M, y + h - M), px, py), inBar = InAnyBar(p);
     if ((GetAsyncKeyState(VK_ESCAPE) & 0x8000) || (lPress && !inPanel && !inBar) || (rPress && !inPanel)) Close();
   }
 };
@@ -2845,6 +3232,7 @@ static void PlaceStatusMenu(int kind, float anchorX) {
   s_status.hot = -1;
   float W2 = s_status.MW + s_status.M * 2;
   RectF b = PopBar();
+  s_status.dpiScale = PopScale();
   s_status.Move(std::min(anchorX - s_status.M, b.right - W2 + s_status.M - 6), b.top + MBH + 2 - s_status.M, W2, s_status.ContentH() + s_status.M * 2);
 }
 static void ToggleStatusMenu(int kind, float anchorX) {
@@ -3036,7 +3424,7 @@ struct Slide {
 };
 static void MoveSurfaceX(Surface& s, float nx) {
   if (!s.hwnd) { s.x = nx; return; }
-  SetWindowPos(s.hwnd, nullptr, int(std::lround(nx * G.scale)), int(std::lround(s.y * G.scale)), 0, 0,
+  SetWindowPos(s.hwnd, nullptr, int(std::lround(nx * s.Sc())), int(std::lround(s.y * s.Sc())), 0, 0,
                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
   s.x = nx;
 }
@@ -3179,6 +3567,40 @@ struct NotificationCenter : Surface {
   int lastSec = -1;
   BtState btSt;  // for the Batteries widget; snapshots fill it with demo devices
   unsigned btStGen = ~0u;
+  // Widgets can be removed (right-click > Remove Widget) and added back (Edit Widgets), as on macOS. The removed ones
+  // are saved by name in %APPDATA%\LarpOS\widgets.txt.
+  static constexpr const wchar_t* kWidgetNames[4] = {L"Now Playing", L"Calendar", L"Clock", L"Batteries"};
+  bool hiddenW[4] = {}, widgetsLoaded = false;
+  std::vector<std::pair<RectF, int>> wrects;  // drawn widgets and their index into kWidgetNames
+  RectF editBtn{};
+  static std::wstring WidgetFile() { return DataDir() + L"\\widgets.txt"; }
+  void LoadWidgets() {
+    if (widgetsLoaded) return;
+    widgetsLoaded = true;
+    FILE* f = nullptr;
+    if (g_snapshot || _wfopen_s(&f, WidgetFile().c_str(), L"r, ccs=UTF-8") || !f) return;
+    wchar_t line[128];
+    while (fgetws(line, 128, f)) {
+      std::wstring s = line;
+      while (!s.empty() && (s.back() == L'\n' || s.back() == L'\r')) s.pop_back();
+      for (int k = 0; k < 4; k++) if (s == kWidgetNames[k]) hiddenW[k] = true;
+    }
+    fclose(f);
+  }
+  void SaveWidgets() {
+    FILE* f = nullptr;
+    if (g_snapshot || _wfopen_s(&f, WidgetFile().c_str(), L"w, ccs=UTF-8") || !f) return;
+    for (int k = 0; k < 4; k++) if (hiddenW[k]) fwprintf(f, L"%s\n", kWidgetNames[k]);
+    fclose(f);
+  }
+  void SetWidget(int k, bool shown) { hiddenW[k] = !shown; SaveWidgets(); hover = -1; Render(); }
+  void EditWidgetsMenu() {
+    std::vector<MenuItem> items;
+    for (int k = 0; k < 4; k++)
+      items.push_back({kWidgetNames[k], L"", [this, k] { SetWidget(k, hiddenW[k]); }, false, true, false, [this, k] { return !hiddenW[k]; }});
+    float mh = 10 + 22.f * items.size(), mw = 200;
+    ShowMenu(x + (editBtn.left + editBtn.right) / 2 - mw / 2, y + editBtn.top - 6 - mh, std::move(items), mw);
+  }
   void PollBluetooth() {
     if (g_snapshot || BluetoothGeneration() == btStGen) return;
     btStGen = BluetoothGeneration(); btSt = BluetoothState();
@@ -3211,7 +3633,18 @@ struct NotificationCenter : Surface {
     Text(rt, wdU, RF(L, top, r.left + 170, top + 16), 11, CalRed(), W::Semibold);
     Text(rt, std::to_wstring(t.wDay), RF(L - 2, top + 16, r.left + 170, top + 66), 40, T.text, W::Regular,
          DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
-    Text(rt, L"No events today", RF(L, r.bottom - 34, r.left + 170, r.bottom - 16), 12, T.text2);
+    // LarpOS reads no calendar yet; where Group Policy denies apps the calendar (AppPrivacy\LetAppsAccessCalendar = 2,
+    // as on Tesla laptops), say so, as the empty notification list does.
+    static const bool calDenied = [] {
+      DWORD v = 0, n = sizeof(v);
+      return RegGetValueW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Policies\\Microsoft\\Windows\\AppPrivacy", L"LetAppsAccessCalendar",
+                          RRF_RT_REG_DWORD, nullptr, &v, &n) == ERROR_SUCCESS && v == 2;
+    }();
+    if (calDenied) {
+      Text(rt, L"Events managed by", RF(L, r.bottom - 50, r.left + 170, r.bottom - 34), 12, T.text2);
+      Text(rt, L"your organization", RF(L, r.bottom - 34, r.left + 170, r.bottom - 16), 12, T.text2);
+    } else
+      Text(rt, L"No calendar connected", RF(L, r.bottom - 34, r.left + 170, r.bottom - 16), 12, T.text2);
     // Month grid on the right.
     wchar_t fd[4] = L"6"; GetLocaleInfoEx(LOCALE_NAME_USER_DEFAULT, LOCALE_IFIRSTDAYOFWEEK, fd, 4);
     int first = (_wtoi(fd) + 1) % 7;  // 0 = Sunday, like wDayOfWeek
@@ -3475,26 +3908,48 @@ struct NotificationCenter : Surface {
       yy = r.bottom + 8;
     }
     if (!list.empty()) yy += 8;
-    RectF np = RF(L, yy, R, yy + 164);
-    CardGlass(rt, np, o);
-    NowPlaying(rt, np);
-    yy = np.bottom + 12;
-    RectF cal = RF(L, yy, R, yy + 164);
-    CardGlass(rt, cal, o);
-    Calendar(rt, cal);
-    yy = cal.bottom + 12;
-    RectF ck = RF(L, yy, L + 164, yy + 164), bt = RF(R - 164, yy, R, yy + 164);
-    CardGlass(rt, ck, o);
-    Clock(rt, ck);
-    CardGlass(rt, bt, o);
-    BatteryState b = ReadBattery();
-    std::vector<const BtDevice*> devs;
-    for (auto& d : btSt.devices)
-      if (d.connected && d.battery >= 0 && devs.size() < (b.present ? 3u : 4u)) devs.push_back(&d);
-    if (!devs.empty()) Batteries(rt, bt, b, devs);
-    else if (b.present) Battery(rt, bt, b);
-    else UpNext(rt, bt);
-    contentBottom = bt.bottom;
+    LoadWidgets();
+    wrects.clear();
+    if (!hiddenW[0]) {
+      RectF np = RF(L, yy, R, yy + 164);
+      CardGlass(rt, np, o);
+      NowPlaying(rt, np);
+      wrects.push_back({np, 0});
+      yy = np.bottom + 12;
+    }
+    if (!hiddenW[1]) {
+      RectF cal = RF(L, yy, R, yy + 164);
+      CardGlass(rt, cal, o);
+      Calendar(rt, cal);
+      wrects.push_back({cal, 1});
+      yy = cal.bottom + 12;
+    }
+    int col = 0;  // small widgets fill a row left to right
+    for (int k : {2, 3}) {
+      if (hiddenW[k]) continue;
+      RectF r = col == 0 ? RF(L, yy, L + 164, yy + 164) : RF(R - 164, yy, R, yy + 164);
+      CardGlass(rt, r, o);
+      if (k == 2) Clock(rt, r);
+      else {
+        BatteryState b = ReadBattery();
+        std::vector<const BtDevice*> devs;
+        for (auto& d : btSt.devices)
+          if (d.connected && d.battery >= 0 && devs.size() < (b.present ? 3u : 4u)) devs.push_back(&d);
+        if (!devs.empty()) Batteries(rt, r, b, devs);
+        else if (b.present) Battery(rt, r, b);
+        else UpNext(rt, r);
+      }
+      wrects.push_back({r, k});
+      col++;
+    }
+    if (col) yy += 164 + 12;
+    // macOS's Edit Widgets button under the last widget.
+    float ew = TextWidth(L"Edit Widgets", 12, W::Semibold) + 30;
+    editBtn = RF((L + R) / 2 - ew / 2, yy, (L + R) / 2 + ew / 2, yy + 28);
+    Shadow(rt, editBtn, 14, 8, 0.12f, 2);
+    Glass(rt, editBtn, 14, o, {.tint = tint, .sheen = 0.6f});
+    Text(rt, L"Edit Widgets", editBtn, 12, T.text, W::Semibold, DWRITE_TEXT_ALIGNMENT_CENTER);
+    contentBottom = editBtn.bottom;
     if (hover >= 0 && hover < (int)cards.size()) {
       RectF d = CloseDotRect(cards[hover].r);
       CloseDot(rt, d, o);
@@ -3515,7 +3970,18 @@ struct NotificationCenter : Surface {
       if (hh != hover) { hover = hh; Render(); }
       return;
     }
+    if (m == WM_RBUTTONUP) {
+      for (auto& [r, k] : wrects)
+        if (InRect(r, mx, my)) {
+          ShowMenu(x + mx, y + my, {{L"Remove Widget", L"", [this, k = k] { SetWidget(k, false); }},
+                                    {L"", L"", nullptr, true},
+                                    {L"Edit Widgets\u2026", L"", [this] { EditWidgetsMenu(); }}}, 170);
+          return;
+        }
+      return;
+    }
     if (m != WM_LBUTTONUP) return;
+    if (InRect(editBtn, mx, my)) { EditWidgetsMenu(); return; }
     if (seekR.right > seekR.left && InRect(seekR, mx, my)) {  // click on the timeline jumps there
       double t = std::clamp((mx - seekR.left) / (seekR.right - seekR.left), 0.f, 1.f) * media.dur;
       media.pos = t; media.posAt = GetTickCount64();
@@ -3546,7 +4012,8 @@ struct NotificationCenter : Surface {
   }
   void Open() {
     RectF b = PopBar();
-    RectF mon = MonitorDipsAt(b.left + 1, b.top + 1);
+    dpiScale = PopScale();
+    RectF mon = MonitorDipsAt(b.left + 1, b.top + 1, Sc());
     float W2 = CW + M * 2, top = b.top + MBH + 8 - M;
     baseX = b.right - 10 - CW - M;
     float off = CW + M + 10;
@@ -3592,12 +4059,12 @@ struct NotificationCenter : Surface {
     if (t.wSecond != lastSec || g != mediaGen || bg != btStGen) { lastSec = t.wSecond; Render(); }
     if (GetAsyncKeyState(VK_LBUTTON) & 0x8000 || GetAsyncKeyState(VK_ESCAPE) & 0x8000) {
       POINT p; GetCursorPos(&p);
-      float px = p.x / G.scale, py = p.y / G.scale;
+      float px = p.x / Sc(), py = p.y / Sc();
       RectF b = PopBar();
       bool onBarIcon = InRect(RF(b.right - 260, b.top, b.right, b.top + MBH), px, py);
       bool esc = GetAsyncKeyState(VK_ESCAPE) & 0x8000;
       bool inside = InRect(RF(x + M - 6, y + M - 6, x + M + CW, y + contentBottom), px, py);  // cards, widgets and the gaps between
-      if (esc || (!onBarIcon && !inside)) Close();
+      if (!MenuOpen() && (esc || (!onBarIcon && !inside))) Close();  // its widget menus handle their own outside clicks
     }
   }
 };
@@ -3763,6 +4230,7 @@ static AppBar s_appbars[2 + kExtraDisplays]{};  // [0] menu bar, [1] Dock, [2..]
 // Other displays (see SyncSecondaryDisplays). peekDock: the full-screen window there is LarpOS's, so the Dock peeks.
 struct ExtraDisplay { MenuBar bar; Desktop desk; RECT mon{}; float scale = 0; bool used = false, full = false, peekDock = false; };
 static ExtraDisplay s_extra[kExtraDisplays];
+static bool IsExtraDesktop(HWND h) { for (auto& e : s_extra) if (e.used && e.desk.hwnd == h) return true; return false; }
 static bool s_fullscreenApp = false;              // a full-screen window covers the main display
 static bool s_mainPeekDock = false, s_mainPeekBar = false;
 // The Dock follows the pointer to another display, as on macOS (main.cpp's DockFollow decides when).
@@ -3771,7 +4239,7 @@ static bool s_dockFull = false;  // a full-screen window covers the Dock's monit
 static RECT DockMonRect() { return IsRectEmpty(&s_dockMon) ? RECT{0, 0, G.screenW, G.screenH} : s_dockMon; }
 static void AppBarSetPos(AppBar& a) {
   APPBARDATA ab{sizeof(ab)}; ab.hWnd = a.h; ab.uEdge = a.edge;
-  LONG t = (LONG)std::lround(a.thick * G.scale);
+  LONG t = (LONG)std::lround(a.thick * RectScale(a.mon));  // thick is DIPs of the appbar's own display
   RECT m = IsRectEmpty(&a.mon) ? RECT{0, 0, G.screenW, G.screenH} : a.mon;
   ab.rc = m;
   if (a.edge == ABE_TOP) ab.rc.bottom = m.top + t; else ab.rc.top = m.bottom - t;
@@ -3823,7 +4291,7 @@ static void CALLBACK EdgePeekTick(HWND, UINT, UINT_PTR, DWORD) {
     if (s_barAway >= 4) { s_barPeek = false; s_bar.Show(false); }
   }
   if (s_dockPeek) {
-    bool away = !popup && !s_preview.visible && (!onDock || p.y < dm.bottom - (LONG)std::lround(s_dock.H() * G.scale));
+    bool away = !popup && !s_preview.visible && (!onDock || p.y < dm.bottom - (LONG)std::lround(s_dock.H() * s_dock.Sc()));
     s_dockAway = away ? s_dockAway + 1 : 0;
     if (s_dockAway >= 4) { s_dockPeek = false; s_dock.Show(false); }
   }
@@ -3894,10 +4362,14 @@ static bool BelowAnApp(HWND h) {
 // the Dock only on a display whose bottom edge is free; Theo's HP sits above the laptop, so the Dock stays on the
 // laptop. Each extra display gets a menu bar (an appbar on that monitor's top edge) and a desktop. main.cpp hides that
 // display's Windows taskbar (unless --keep-secondary-taskbar) and reports full-screen windows there.
-static bool InAnyBar(float px, float py) {
-  if (InRect(RF(s_bar.x, s_bar.y, s_bar.x + s_bar.w, s_bar.y + MBH), px, py)) return true;
+static bool InAnyBar(POINT p) {  // each bar in its own DIPs, since the displays may differ in scale
+  auto in = [&p](const MenuBar& b) {
+    float s = b.Sc();
+    return InRect(RF(b.x, b.y, b.x + b.w, b.y + MBH), p.x / s, p.y / s);
+  };
+  if (in(s_bar)) return true;
   for (auto& e : s_extra)
-    if (e.used && InRect(RF(e.bar.x, e.bar.y, e.bar.x + e.bar.w, e.bar.y + MBH), px, py)) return true;
+    if (e.used && in(e.bar)) return true;
   return false;
 }
 static void SyncSecondaryDisplays() {
@@ -3913,7 +4385,8 @@ static void SyncSecondaryDisplays() {
     ExtraDisplay& e = s_extra[i];
     AppBar& a = s_appbars[2 + i];
     bool want = i < (int)mons.size();
-    if (want && e.used && EqualRect(&e.mon, &mons[i]) && e.scale == G.scale) { any = true; continue; }
+    float ms = want ? RectScale(mons[i]) : 0;
+    if (want && e.used && EqualRect(&e.mon, &mons[i]) && e.scale == ms) { any = true; continue; }
     if (a.on) { APPBARDATA ab{sizeof(ab)}; ab.hWnd = a.h; SHAppBarMessage(ABM_REMOVE, &ab); a.on = false; }
     if (!want) {
       a.retry = false;
@@ -3921,10 +4394,10 @@ static void SyncSecondaryDisplays() {
       continue;
     }
     any = true;
-    e.mon = mons[i]; e.scale = G.scale; e.used = true; e.full = false;
-    // Surfaces are positioned in DIPs at the main display's scale; the HP and the laptop are both at 100%.
-    float x = e.mon.left / G.scale, y = e.mon.top / G.scale, w = (e.mon.right - e.mon.left) / G.scale,
-          h = (e.mon.bottom - e.mon.top) / G.scale;
+    e.mon = mons[i]; e.scale = ms; e.used = true; e.full = false;
+    // This display's bar and desktop lay out in DIPs at its own scale, so the bar keeps macOS's size on each display.
+    e.bar.dpiScale = e.desk.dpiScale = ms;
+    float x = e.mon.left / ms, y = e.mon.top / ms, w = (e.mon.right - e.mon.left) / ms, h = (e.mon.bottom - e.mon.top) / ms;
     e.desk.secondary = e.bar.secondary = true;
     if (!e.desk.hwnd) { e.desk.x = x; e.desk.y = y; e.desk.w = w; e.desk.h = h; e.desk.Create(0, false); }
     else e.desk.Move(x, y, w, h);
@@ -3961,7 +4434,9 @@ static void PlaceDock() {
   float dh = s_dock.H();
   s_preview.Close();
   s_dock.mouseX = -1; s_dock.hot = -1;
-  s_dock.Move(m.left / G.scale, m.bottom / G.scale - dh, (m.right - m.left) / G.scale, dh);
+  s_dock.dpiScale = IsRectEmpty(&s_dockMon) ? 0 : RectScale(s_dockMon);  // the Dock's size follows its display's scale
+  float sc = s_dock.Sc();
+  s_dock.Move(m.left / sc, m.bottom / sc - dh, (m.right - m.left) / sc, dh);
   AppBar& a = s_appbars[1];
   if (a.on) { APPBARDATA ab{sizeof(ab)}; ab.hWnd = a.h; SHAppBarMessage(ABM_REMOVE, &ab); a.on = false; }
   RegisterAppBar(a, s_dock.hwnd, ABE_BOTTOM, s_dock.ReservedH(), IsRectEmpty(&s_dockMon) ? nullptr : &s_dockMon);
@@ -4178,9 +4653,11 @@ static void ApplyDisplayChange() {
   if (!dockMonOk) s_dockMon = {};
   RECT dm = DockMonRect();
   float dh = s_dock.H();
-  if (!dockMonOk || s_dock.x != dm.left / G.scale || s_dock.y != dm.bottom / G.scale - dh || s_dock.w != (dm.right - dm.left) / G.scale)
+  float dsc = IsRectEmpty(&s_dockMon) ? 0 : RectScale(s_dockMon), ds = dsc > 0 ? dsc : G.scale;
+  if (!dockMonOk || s_dock.dpiScale != dsc || s_dock.x != dm.left / ds || s_dock.y != dm.bottom / ds - dh || s_dock.w != (dm.right - dm.left) / ds)
     PlaceDock();
   for (auto& a : s_appbars) if (a.on) AppBarSetPos(a);
+  CaptureDisplaysChanged();  // lensed glass on every display, including one just plugged in
 }
 static void CALLBACK DisplayTimer(HWND, UINT, UINT_PTR, DWORD) {
   KillTimer(nullptr, s_displayTimer); s_displayTimer = 0;
@@ -4204,6 +4681,7 @@ void CreateShell() {
   s_spot.Create(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, true);  // focusable, but kept out of Alt+Tab and Task View
   s_ghost.Create(WS_EX_TOPMOST | WS_EX_TRANSPARENT, false);
   s_preview.Init();
+  s_mc.Init();
   s_cc.Create(WS_EX_TOPMOST, false);
   if (s_cc.hwnd) SysControlsStart();  // no windows (and no system calls) in --snapshot/--bench
   s_status.Create(WS_EX_TOPMOST, false);
@@ -4214,6 +4692,8 @@ void CreateShell() {
   RefreshRunning();
   LoadPins();
   s_dock.Rebuild();
+  DeskIconsAttach(&s_desktop);
+  s_dock.InitDrop();
   if (g_snapshot) { s_desktop.visible = s_bar.visible = s_dock.visible = true; return; }
   RepairRunAtStartup();
   s_desktop.Show(true);
@@ -4222,6 +4702,7 @@ void CreateShell() {
   s_dock.Show(true);
   RegisterAppBar(s_appbars[0], s_bar.hwnd, ABE_TOP, MBH);
   RegisterAppBar(s_appbars[1], s_dock.hwnd, ABE_BOTTOM, s_dock.ReservedH());
+  s_desktop.Layout(); s_desktop.Render();  // icons fit the work area the menu bar and Dock just reserved
   SyncSecondaryDisplays();
   ShellActiveDisplayCheck();
   PublishDock();
@@ -4339,6 +4820,7 @@ void SnapshotScene(D2DRT* rt, int scene) {
     s_menu.items = {{L"About This PC"}, {L"", L"", nullptr, true}, {L"System Settings…", L"Win+I"}, {L"App Store…"}, {L"", L"", nullptr, true},
                     {L"Force Quit…", L"Ctrl+Shift+Esc"}, {L"", L"", nullptr, true}, {L"Sleep"}, {L"Restart…"}, {L"Shut Down…"}, {L"", L"", nullptr, true},
                     {L"Lock Screen", L"Win+L"}, {L"", L"", nullptr, true},
+                    {L"Show Desktop Icons", L"", nullptr, false, true, false, [] { return true; }},
                     {L"Run on Startup", L"", nullptr, false, true, false, [] { return true; }}, {L"Quit LarpOS"}};
     s_menu.hot = 2;
     float hh = s_menu.PAD * 2; for (auto& it : s_menu.items) hh += it.separator ? s_menu.SH : s_menu.IH;
@@ -4384,6 +4866,12 @@ void SnapshotScene(D2DRT* rt, int scene) {
     s_nc.hover = scene == 16 ? 1 : -1;  // cards: Teams stack, Outlook, Windows Security; the pointer is on Outlook's
     draw(s_nc);
     s_nc.hover = -1; s_nc.expanded.clear();
+  }
+  if (scene == 20) {  // Mission Control with stand-in windows; the pointer on the GitHub window
+    s_mc.Demo();
+    draw(s_mc);
+    draw(s_dock);
+    s_mc.cards.clear(); s_mc.demo = false;
   }
   if (scene == 17) {  // volume pop-up and a banner
     s_hud.Present(0, 0.62f, false);
