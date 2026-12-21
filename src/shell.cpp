@@ -3290,7 +3290,7 @@ struct About : Surface {
     DrawTrafficLights(rt, r.left + 14, r.top + 14, lightsHover, true);
     DrawIcon(rt, Icon::Emblem, RXYWH((w - 96) / 2, r.top + 44, 96, 96));
     Text(rt, L"LarpOS", RF(r.left, r.top + 150, r.right, r.top + 182), 24, T.text, W::Bold, DWRITE_TEXT_ALIGNMENT_CENTER);
-    Text(rt, L"Version 1.0 · Golden Gate style", RF(r.left, r.top + 182, r.right, r.top + 200), 11, T.text2, W::Regular, DWRITE_TEXT_ALIGNMENT_CENTER);
+    Text(rt, L"Version 1.1 · Golden Gate style", RF(r.left, r.top + 182, r.right, r.top + 200), 11, T.text2, W::Regular, DWRITE_TEXT_ALIGNMENT_CENTER);
     const wchar_t* keys[] = {L"Chip", L"Memory", L"Display", L"System"};
     std::wstring vals[] = {cpu, mem, disp, os};
     for (int i = 0; i < 4; i++) {
