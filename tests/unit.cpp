@@ -126,6 +126,44 @@ int wmain() {
     Check(rowTop >= c.top && rowTop + 98 <= c.bottom, "finder.arrow_keys_scroll_selection_into_view",
           L"sel row top at y=" + std::to_wstring((int)rowTop) + L", visible " + std::to_wstring((int)c.top) + L"-" + std::to_wstring((int)c.bottom));
   }
+  {  // Column view: Ctrl+3 switches; selecting a folder opens a column; Right enters it, Left steps back.
+    Finder f; FinderAt(f);
+    f.Navigate(winDir, false);
+    BYTE ks[256]; GetKeyboardState(ks);
+    ks[VK_CONTROL] = 0x80; SetKeyboardState(ks);
+    f.OnKey(WM_KEYDOWN, '3', 0);
+    ks[VK_CONTROL] = 0; SetKeyboardState(ks);
+    Check(f.view == 2 && f.cols.size() == 1, "finder.ctrl3_switches_to_columns",
+          L"view=" + std::to_wstring(f.view) + L" cols=" + std::to_wstring(f.cols.size()));
+    auto rowY = [&](int k, int i) { return f.Content().top + 4 + i * f.RH + f.RH / 2 - f.CScroll(k); };
+    auto colX = [&](int k) { RectF cr = f.ColRect(k); return (cr.left + cr.right) / 2; };
+    int s32 = -1;
+    for (int i = 0; i < (int)f.shown.size(); i++) if (!_wcsicmp(f.shown[i].name.c_str(), L"System32")) s32 = i;
+    f.sel = s32; f.EnsureVisible(); f.sel = -1;  // scroll the row into view, then click it
+    f.OnMouse(WM_LBUTTONDOWN, colX(0), rowY(0, s32), 0);
+    Check(s32 >= 0 && f.sel == s32 && f.cols.size() == 2 && !_wcsicmp(f.cols[1].path.c_str(), (winDir + L"\\System32").c_str()),
+          "finder.columns_click_folder_opens_column", L"cols=" + std::to_wstring(f.cols.size()) + (f.cols.size() > 1 ? L" next=" + f.cols[1].path : L""));
+    f.OnKey(WM_KEYDOWN, VK_RIGHT, 0);
+    Check(f.colAct == 1 && f.sel == 0 && !_wcsicmp(f.path.c_str(), (winDir + L"\\System32").c_str()), "finder.columns_right_enters_folder",
+          L"active=" + std::to_wstring(f.colAct) + L" sel=" + std::to_wstring(f.sel) + L" path=" + f.path);
+    bool firstIsDir = !f.shown.empty() && f.shown[0].dir;
+    size_t deep = f.cols.size();
+    f.OnKey(WM_KEYDOWN, VK_LEFT, 0);
+    Check(f.colAct == 0 && f.path == winDir && f.sel == s32 && f.cols.size() == 2 && f.cols[1].sel == -1 && (!firstIsDir || deep == 3),
+          "finder.columns_left_returns_to_parent", L"active=" + std::to_wstring(f.colAct) + L" cols " + std::to_wstring(deep) + L"->" +
+          std::to_wstring(f.cols.size()) + L" path=" + f.path);
+    int np = -1;
+    for (int i = 0; i < (int)f.shown.size(); i++) if (!_wcsicmp(f.shown[i].name.c_str(), L"notepad.exe")) np = i;
+    f.sel = np; f.EnsureVisible(); f.sel = -1;
+    f.OnMouse(WM_LBUTTONDOWN, colX(0), rowY(0, np), 0);
+    const FItem* pv = f.PreviewItem();
+    Check(np >= 0 && f.cols.size() == 1 && pv && pv->name == f.shown[np].name, "finder.columns_file_shows_preview",
+          L"cols=" + std::to_wstring(f.cols.size()) + L" preview=" + (pv ? pv->name : L"(none)"));
+    f.sel = s32; f.SyncCols(); f.OnKey(WM_KEYDOWN, VK_RIGHT, 0);
+    f.OnMouse(WM_LBUTTONDOWN, (f.ViewBtn(0).left + f.ViewBtn(0).right) / 2, (f.ViewBtn(0).top + f.ViewBtn(0).bottom) / 2, 0);
+    Check(f.view == 0 && f.cols.empty() && !_wcsicmp(f.path.c_str(), (winDir + L"\\System32").c_str()), "finder.columns_to_icons_keeps_active_folder",
+          L"view=" + std::to_wstring(f.view) + L" path=" + f.path);
+  }
 
   // ---- Dock "Quit" on Finder: which windows would CloseAppWindows(0) send WM_CLOSE to? (read-only) ----
   {
@@ -323,6 +361,58 @@ int wmain() {
     bool noTrash = s_dock.previewWait == -1;
     if (closed >= 0) s_dock.PreviewHover(closed);
     Check(waits && noTrash && s_dock.previewWait == -1, "dock.preview_waits_for_hover_on_running_apps");
+  }
+
+  // Mission Control layout: windows never overlap, stay inside the area, keep their shape and their left/right and
+  // top/bottom order, and a lone window is not blown up past 80%.
+  {
+    RECT area{48, 72, 1872, 940};
+    std::vector<RECT> wins = {{180, 120, 1080, 680}, {520, 200, 1620, 900}, {1250, 90, 1670, 610}, {120, 560, 760, 960},
+                              {900, 420, 1720, 980}, {0, 0, 1920, 1080}, {300, 300, 700, 500}};
+    bool ok = true; std::wstring why;
+    for (size_t n = 1; n <= wins.size(); n++) {
+      std::vector<RECT> in(wins.begin(), wins.begin() + n), out = McLayout(in, area, 40, 0.8f);
+      for (size_t i = 0; i < n; i++) {
+        const RECT& r = out[i];
+        if (r.left < area.left || r.top < area.top || r.right > area.right || r.bottom > area.bottom) { ok = false; why = L"outside, n=" + std::to_wstring(n); }
+        float a0 = float(in[i].right - in[i].left) / (in[i].bottom - in[i].top), a1 = float(r.right - r.left) / (r.bottom - r.top);
+        if (std::abs(a0 - a1) > 0.02f * a0) { ok = false; why = L"aspect, n=" + std::to_wstring(n); }
+        for (size_t j = 0; j < i; j++) {
+          RECT x; if (IntersectRect(&x, &r, &out[j])) { ok = false; why = L"overlap, n=" + std::to_wstring(n); }
+        }
+      }
+    }
+    Check(ok, "missioncontrol.layout_fits_without_overlap", why);
+    std::vector<RECT> one = McLayout({{0, 0, 1920, 1080}}, area, 40, 0.8f);
+    Check(one[0].right - one[0].left <= 1536 + 1 && (one[0].left + one[0].right) / 2 == (area.left + area.right) / 2,
+          "missioncontrol.single_window_capped_and_centred", L"w " + std::to_wstring(one[0].right - one[0].left));
+    std::vector<RECT> pair = McLayout({{1000, 100, 1800, 700}, {50, 120, 850, 720}}, area, 40, 0.8f);
+    std::vector<RECT> stack = McLayout({{100, 600, 1700, 1000}, {120, 50, 1720, 450}}, area, 40, 0.8f);
+    Check(pair[1].right <= pair[0].left && stack[1].bottom <= stack[0].top, "missioncontrol.layout_keeps_window_order");
+  }
+
+  // Notification Center widgets: a removed widget stays removed after a restart, and adding it back clears the file.
+  {
+    wchar_t tmp[MAX_PATH]; GetTempPathW(MAX_PATH, tmp);
+    std::wstring appdata = std::wstring(tmp) + L"larpos-unit-appdata";
+    wchar_t realAppdata[MAX_PATH]; GetEnvironmentVariableW(L"APPDATA", realAppdata, MAX_PATH);
+    CreateDirectoryW(appdata.c_str(), nullptr);
+    SetEnvironmentVariableW(L"APPDATA", appdata.c_str());
+    g_snapshot = false;
+    NotificationCenter a;
+    DeleteFileW(a.WidgetFile().c_str());
+    a.LoadWidgets();
+    a.SetWidget(1, false);  // Remove Widget on Calendar
+    NotificationCenter b; b.LoadWidgets();
+    bool kept = b.hiddenW[1] && !b.hiddenW[0] && !b.hiddenW[2] && !b.hiddenW[3];
+    b.SetWidget(1, true);   // Edit Widgets > Calendar on
+    NotificationCenter c; c.LoadWidgets();
+    bool back = !c.hiddenW[1];
+    g_snapshot = true;
+    DeleteFileW(a.WidgetFile().c_str());
+    RemoveDirectoryW((appdata + L"\\LarpOS").c_str()); RemoveDirectoryW(appdata.c_str());
+    SetEnvironmentVariableW(L"APPDATA", realAppdata);
+    Check(kept && back, "nc.widget_removal_persists", L"kept " + std::to_wstring(kept) + L" back " + std::to_wstring(back));
   }
 
   // Wallpaper reload, as when a slideshow rewrites TranscodedWallpaper in place: a half-written file keeps the old
@@ -742,6 +832,129 @@ int wmain() {
     }
   }
 
+  // ---- Desktop icons (#3) and drag and drop (#5) ----
+  {
+    RectF a = RF(0, 24, 1600, 900);
+    RectF c00 = DeskCell(a, 0, 0), c01 = DeskCell(a, 0, 1), c10 = DeskCell(a, 1, 0);
+    Check(c00.right > 1580 && c00.top < 40 && c01.top > c00.top && c01.left == c00.left && c10.right <= c00.left + 0.5f,
+          "desktop.grid_fills_down_from_top_right");
+    Check(DeskRowsIn(a) == 8, "desktop.rows_fit_work_area", std::to_wstring(DeskRowsIn(a)) + L" rows");
+    DeskIcons d; d.fake = true; d.persist = false;
+    d.items = d.Scan();  // Projects, Q4 Roadmap.pdf, Screenshot..., Budget.xlsx, Notes.txt
+    d.saved[DeskIcons::Key(d.items[3].path)] = POINT{2, 4};
+    d.Place();
+    Check(d.items[3].col == 2 && d.items[3].row == 4, "desktop.saved_slot_kept");
+    Check(d.items[0].col == 0 && d.items[0].row == 0 && d.items[1].row == 1 && d.items[4].col == 0 && d.items[4].row == 3,
+          "desktop.new_items_take_next_free_slots");
+    d.MoveTo(4, POINT{0, 0});  // Projects sits there: Notes goes to the nearest free slot
+    Check(d.items[4].col == 1 && d.items[4].row == 0, "desktop.drop_on_taken_slot_snaps_to_nearest_free", std::to_wstring(d.items[4].col) + L"," + std::to_wstring(d.items[4].row));
+    d.MoveTo(4, POINT{5, 2});
+    Check(d.items[4].col == 5 && d.items[4].row == 2, "desktop.drop_on_free_slot_lands_there");
+    d.saved[DeskIcons::Key(d.items[2].path)] = POINT{0, 40};  // below today's grid (Dock took the space)
+    d.Place();
+    Check(d.items[2].col >= 0 && d.saved[DeskIcons::Key(d.items[2].path)].y == 40, "desktop.offscreen_slot_remembered");
+    d.CleanUp(1);
+    bool packed = true;
+    for (int i = 0; i < (int)d.items.size(); i++) packed &= d.items[i].col == 0 && d.items[i].row == i;
+    Check(packed && d.items[0].label == L"Budget.xlsx", "desktop.clean_up_by_name_repacks", d.items[0].label);
+    d.sel = 0; d.Step(0, 1);
+    Check(d.sel == 1, "desktop.arrow_down_walks_column");
+    Check(DeskIconsShownPref(-1, -1) && DeskIconsShownPref(-1, 0) && !DeskIconsShownPref(-1, 1),
+          "desktop.hidden_by_default_when_windows_hides_icons");
+    Check(DeskIconsShownPref(1, 1) && !DeskIconsShownPref(0, 0), "desktop.own_choice_beats_windows_setting");
+    RectF hit = d.IconRect(d.items[0], d.Area());
+    float hx = (hit.left + hit.right) / 2, hy = (hit.top + hit.bottom) / 2;
+    bool hitShown = d.HitTest(hx, hy) == 0;
+    d.SetShown(false);
+    Check(hitShown && d.HitTest(hx, hy) == -1 && d.sel == -1 && !d.Drop(hx, hy, nullptr).path.size(),
+          "desktop.hidden_icons_take_no_clicks_or_drops");
+    d.SetShown(true);
+    Check(d.HitTest(hx, hy) == 0 && d.items.size() == 5, "desktop.shown_again_keeps_items_and_slots");
+  }
+  {
+    wchar_t tmp[MAX_PATH]; GetTempPathW(MAX_PATH, tmp);
+    std::wstring dd = std::wstring(tmp) + L"larpos-unit-drop";
+    CreateDirectoryW(dd.c_str(), nullptr); CreateDirectoryW((dd + L"\\Sub").c_str(), nullptr);
+    if (HANDLE fh = CreateFileW((dd + L"\\a.txt").c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr); fh != INVALID_HANDLE_VALUE) CloseHandle(fh);
+    Finder f; FinderAt(f);
+    f.Navigate(dd, false);
+    RectF c = f.Content();
+    int cols = f.Cols();
+    float cellW = (c.right - c.left - 20) / cols;
+    DropSpot onFolder = f.DropAt(f.x + c.left + 10 + cellW / 2, f.y + c.top + 6 + 30);
+    Check(!f.shown.empty() && f.shown[0].dir && onFolder.path == f.shown[0].path && f.dropHot == 0,
+          "finder.drop_on_folder_targets_it", onFolder.path);
+    DropSpot onEmpty = f.DropAt(f.x + c.right - 12, f.y + c.bottom - 8);
+    Check(onEmpty.path == dd && f.dropHot == -1, "finder.drop_on_empty_targets_open_folder", onEmpty.path);
+    DropSpot onFile = f.DropAt(f.x + c.left + 10 + cellW * 1.5f, f.y + c.top + 6 + 30);
+    Check(onFile.path == dd && f.dropHot == -1, "finder.drop_on_document_targets_open_folder", onFile.path);
+    f.dragPath = f.shown[0].path;
+    DropSpot onSelf = f.DropAt(f.x + c.left + 10 + cellW / 2, f.y + c.top + 6 + 30);
+    Check(onSelf.path == dd, "finder.drop_on_itself_targets_open_folder", onSelf.path);
+    f.dragPath.clear();
+    DropSpot outside = f.DropAt(f.x + 2, f.y + 2);
+    Check(outside.path.empty() && !outside.recycle, "finder.no_drop_in_shadow_margin");
+    DeleteFileW((dd + L"\\a.txt").c_str()); RemoveDirectoryW((dd + L"\\Sub").c_str()); RemoveDirectoryW(dd.c_str());
+  }
+
+  // ---- Per-display scale: laptop at 175%, HP above it at 100% (the mixed setup from the #8 test) ----
+  {
+    float savedScale = G.scale;
+    G.scale = 1.75f;
+    Surface* probe = &s_about;
+    float savedDpi = probe->dpiScale;
+    probe->dpiScale = 0;
+    bool follows = probe->Sc() == 1.75f;
+    probe->dpiScale = 1.f;
+    bool own = probe->Sc() == 1.f;
+    G.scale = 1.25f;
+    Check(follows && own && probe->Sc() == 1.f, "scale.surface_follows_main_unless_set");
+    probe->dpiScale = savedDpi;
+    G.scale = 1.75f;
+
+    g_inputScale = 0;
+    bool inputMain = InputScale() == 1.75f;
+    g_inputScale = 1.f;
+    Check(inputMain && InputScale() == 1.f, "scale.input_scale_defaults_to_main");
+    g_inputScale = 0;
+
+    // Bars: the main one in DIPs at 1.75, the HP's in DIPs at 1.0 at its own place above.
+    float bx = s_bar.x, by = s_bar.y, bw = s_bar.w, bd = s_bar.dpiScale;
+    ExtraDisplay& e = s_extra[0];
+    bool savedUsed = e.used;
+    float sx = e.bar.x, sy = e.bar.y, sw = e.bar.w, sd = e.bar.dpiScale;
+    s_bar.x = 0; s_bar.y = 0; s_bar.w = 1920 / 1.75f; s_bar.dpiScale = 0;
+    e.used = true; e.bar.dpiScale = 1.f; e.bar.x = 3; e.bar.y = -1200; e.bar.w = 1920;
+    bool hpBar = InAnyBar(POINT{100, -1190});      // 10 px down the HP's 26 px bar
+    bool hpBelow = !InAnyBar(POINT{100, -1160});   // 40 px down: below the HP's bar
+    bool mainBar = InAnyBar(POINT{100, 40});       // 26 DIPs at 175% = 45.5 px
+    bool mainBelow = !InAnyBar(POINT{100, 50});
+    Check(hpBar && hpBelow && mainBar && mainBelow, "scale.menu_bar_hit_uses_each_bars_scale",
+          std::to_wstring(hpBar) + std::to_wstring(hpBelow) + std::to_wstring(mainBar) + std::to_wstring(mainBelow));
+    e.used = savedUsed; e.bar.x = sx; e.bar.y = sy; e.bar.w = sw; e.bar.dpiScale = sd;
+    s_bar.x = bx; s_bar.y = by; s_bar.w = bw; s_bar.dpiScale = bd;
+
+    // A menu opened from a click on a 100% surface lays out at 100%, clamped to the display in those DIPs.
+    std::vector<MenuItem> items = {{L"New Folder", L"", nullptr}, {L"Get Info", L"", nullptr}};
+    g_inputScale = 1.f;
+    ShowMenu(100, 30, items);
+    bool at100 = s_menu.dpiScale == 1.f && std::abs(s_menu.x - (100 - s_menu.M)) < 0.01f;
+    ShowMenu(1900, 30, items);
+    float right100 = s_menu.x + s_menu.w - s_menu.M;  // the main display is 1920 px = 1920 DIPs at 100%
+    g_inputScale = 0;
+    ShowMenu(1900, 30, items);
+    float right175 = s_menu.x + s_menu.w - s_menu.M;   // 1920 px = 1097 DIPs at 175%
+    bool mainMenu = s_menu.dpiScale == 0;
+    CloseMenu();
+    Check(at100 && mainMenu && right100 <= 1920 + 0.5f && right100 > 1900 && right175 <= 1920 / 1.75f + 0.5f,
+          "scale.menu_takes_the_clicked_surfaces_scale", std::to_wstring(right100) + L" / " + std::to_wstring(right175));
+
+    // The main display always reports the shell's own scale, so appbars there never disagree with the bar.
+    RECT primary{0, 0, 1920, 1080};
+    Check(RectScale(RECT{}) == 1.75f && RectScale(primary) == 1.75f, "scale.main_display_reports_shell_scale",
+          std::to_wstring(RectScale(primary)));
+    G.scale = savedScale;
+  }
   wprintf(L"\n%d passed, %d failed\n", s_pass, s_fail);
   return s_fail;
 }
